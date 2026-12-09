@@ -1,7 +1,7 @@
 import AppKit
 import XCTest
 
-// The tests draw invented shapes only. The real logos in this repository are the bundled company marks, and only AccountCompanyTests read them.
+// Renderer and geometry tests draw invented shapes so pixel assertions stay deterministic; bundled provider logo tests verify the real bundled PDFs.
 private struct SyntheticLogo {
     var canvas = CGSize(width: 512, height: 256)
     var mark = CGRect(x: 128, y: 32, width: 256, height: 128)
@@ -280,28 +280,38 @@ final class ProviderLogoLibraryTests: XCTestCase {
 
 @MainActor
 final class UsageStoreLogosTests: XCTestCase {
+    func testBundledProviderLogosLoadForEveryRegisteredProviderAndExcludeCompanyBadges() {
+        for provider in ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra"] {
+            XCTAssertNotNil(ProviderLogoCatalog.bundled.logo(for: provider, appearance: .dark), "\(provider) on dark")
+            XCTAssertNotNil(ProviderLogoCatalog.bundled.logo(for: provider, appearance: .light), "\(provider) on light")
+        }
+        XCTAssertNil(ProviderLogoCatalog.bundled.logo(for: "company-gmail", appearance: .dark))
+    }
+
     func testTheStoreLoadsLogosBesideItsSettingsAndReloadsThemOnThePresentationTick() async throws {
         let directory = try makeTemporaryDirectory()
         let logos = directory.appendingPathComponent("Logos", isDirectory: true)
         try FileManager.default.createDirectory(at: logos, withIntermediateDirectories: true)
+        // A 2:1 synthetic override replaces the square bundled Anthropic mark.
         try SyntheticLogo().writePNG(to: logos.appendingPathComponent("anthropic.png"))
         let store = UsageStore(persistence: AppPersistence(directoryURL: directory), presentationInterval: .milliseconds(20)) { _ in
             UsageSnapshot(generatedAt: Date(), reportDrafts: [])
         }
 
         await store.start()
-        XCTAssertNotNil(store.logos.logo(for: "anthropic", appearance: .dark))
-        XCTAssertNil(store.logos.logo(for: "openai-codex", appearance: .dark))
+        XCTAssertEqual(try XCTUnwrap(store.logos.logo(for: "anthropic", appearance: .dark)).aspectRatio, 2, accuracy: 0.01)
+        XCTAssertNotNil(store.logos.logo(for: "openai-codex", appearance: .dark))
+        XCTAssertNil(store.logos.logo(for: "mistral", appearance: .dark))
 
-        try SyntheticLogo().writePNG(to: logos.appendingPathComponent("openai-codex.png"))
+        try SyntheticLogo().writePNG(to: logos.appendingPathComponent("mistral.png"))
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: logos.path)
         var attempts = 0
-        while store.logos.logo(for: "openai-codex", appearance: .dark) == nil, attempts < 250 {
+        while store.logos.logo(for: "mistral", appearance: .dark) == nil, attempts < 250 {
             try await Task.sleep(for: .milliseconds(20))
             attempts += 1
         }
 
-        XCTAssertNotNil(store.logos.logo(for: "openai-codex", appearance: .dark))
+        XCTAssertNotNil(store.logos.logo(for: "mistral", appearance: .dark))
         await store.shutdown()
     }
 }

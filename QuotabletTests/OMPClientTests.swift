@@ -299,6 +299,104 @@ final class OMPClientTests: XCTestCase {
         XCTAssertTrue(cursor.productUsage.isEmpty)
     }
 
+    func testGoogleAiUltraWireShapeDecodesMonthlyAllowanceAndSevenDayGrantExpiry() throws {
+        let payload = Data(
+            #"""
+            {
+              "generatedAt": 1800000000000,
+              "reports": [
+                {
+                  "provider": "google-ai-ultra",
+                  "fetchedAt": 1800000000000,
+                  "metadata": {
+                    "accountId": "sub-synthetic-1",
+                    "email": "person@gmail.com"
+                  },
+                  "limits": [
+                    {
+                      "id": "gemini-4-hydrogen:tokens",
+                      "label": "Gemini 4 Hydrogen",
+                      "scope": {
+                        "provider": "google-ai-ultra",
+                        "accountId": "sub-synthetic-1",
+                        "modelId": "gemini-4-hydrogen",
+                        "windowId": "allowance"
+                      },
+                      "window": {
+                        "id": "allowance",
+                        "label": "Allowance",
+                        "resetsAt": 1801000000000
+                      },
+                      "amount": {
+                        "used": 100,
+                        "limit": 100,
+                        "remaining": 0,
+                        "usedFraction": 1,
+                        "remainingFraction": 0,
+                        "unit": "percent"
+                      },
+                      "status": "exhausted"
+                    },
+                    {
+                      "id": "gemini-4-neon:tokens",
+                      "label": "Gemini 4 Neon",
+                      "scope": {
+                        "provider": "google-ai-ultra",
+                        "accountId": "sub-synthetic-1",
+                        "modelId": "gemini-4-neon",
+                        "windowId": "allowance"
+                      },
+                      "window": {
+                        "id": "allowance",
+                        "label": "Allowance",
+                        "resetsAt": 1801000000000
+                      },
+                      "amount": {
+                        "used": 0.1,
+                        "limit": 100,
+                        "remaining": 99.9,
+                        "usedFraction": 0.001,
+                        "remainingFraction": 0.999,
+                        "unit": "percent"
+                      },
+                      "status": "ok"
+                    }
+                  ]
+                }
+              ],
+              "disabledCredentials": [
+                {
+                  "id": 9,
+                  "provider": "google-ai-ultra",
+                  "type": "oauth",
+                  "email": "expired@gmail.com",
+                  "cause": "oauth refresh failed: OAuthError: google-ai-ultra token refresh failed: 400 {\"error\": \"invalid_grant\", \"error_description\": \"Token has been expired or revoked.\"}",
+                  "disabledAtMs": 1799996400000
+                }
+              ]
+            }
+            """#.utf8
+        )
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let snapshot = try OMPClient.decode(payload, receivedAt: now)
+        let usage = try XCTUnwrap(snapshot.providerUsage(now: now).first)
+        let detail = try XCTUnwrap(snapshot.providerDetail(of: "google-ai-ultra", now: now))
+
+        XCTAssertEqual(usage.provider, "google-ai-ultra")
+        XCTAssertEqual(usage.accountCount, 1)
+        XCTAssertEqual(usage.disconnectedCount, 1)
+        XCTAssertEqual(usage.measured.map(\.quota.limitID), ["gemini-4-hydrogen:tokens"])
+        XCTAssertEqual(try XCTUnwrap(usage.usedFraction), 1, accuracy: 0.0001)
+        XCTAssertEqual(usage.spokenSummary, "Gemini 100% used, 1 account, 1 account needs sign-in")
+        XCTAssertEqual(detail.accounts[0].report.emailDomain, "gmail.com")
+        XCTAssertEqual(detail.accounts[0].windows.map(\.name.short), ["4 Hydrogen", "4 Neon"])
+        XCTAssertEqual(detail.accounts[0].windows.map(\.name.spoken), ["Gemini 4 Hydrogen", "Gemini 4 Neon"])
+        XCTAssertEqual(detail.accounts[0].urgency, .exhausted)
+        XCTAssertEqual(detail.problems.count, 1)
+        XCTAssertEqual(detail.problems[0].problem.reason, "Token has been expired or revoked.")
+    }
+
     func testScopeDiscriminatorAliasesDoNotBecomeIdentity() throws {
         let payload = Data(
             """

@@ -50,7 +50,7 @@ final class AppPersistence: @unchecked Sendable {
     private let directoryURL: URL
     private let settingsURL: URL
     private let snapshotURL: URL
-    // The user installs logo files here. The app only reads them.
+    // Optional user overrides and extra provider logos live here. The app only reads them.
     let logosDirectoryURL: URL
 
     init(directoryURL: URL? = nil) {

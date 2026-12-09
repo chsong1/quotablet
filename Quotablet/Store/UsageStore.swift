@@ -29,7 +29,7 @@ final class UsageStore {
     private(set) var hiddenMenuBarProviders: Set<String> = []
     // Whether a refresh that finds a window OMP has not started sends the hello that starts it.
     private(set) var startsIdleWindows = false
-    private(set) var logos = ProviderLogoCatalog.empty
+    private(set) var logos = ProviderLogoCatalog.bundled
     private(set) var revealsIdentifiers = true
     private(set) var presentationDate = Date()
 
@@ -62,7 +62,7 @@ final class UsageStore {
         self.persistence = persistence
         self.schedulerInterval = schedulerInterval
         self.presentationInterval = presentationInterval
-        logoLibrary = ProviderLogoLibrary(directoryURL: persistence.logosDirectoryURL)
+        logoLibrary = ProviderLogoLibrary(directoryURL: persistence.logosDirectoryURL, bundled: .bundled)
         self.fetcher = fetcher ?? { configuration in
             try await OMPClient().fetch(configuration: configuration)
         }

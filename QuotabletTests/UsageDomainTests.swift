@@ -286,6 +286,7 @@ final class UsageDomainTests: XCTestCase {
     func testProvidersFollowTheRegistryOrderWithUnknownOnesLastAndAlphabetical() {
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(provider: "mistral", accountID: "m"),
+            report(provider: "google-ai-ultra", accountID: "u"),
             report(provider: "cursor", accountID: "c"),
             report(provider: "groq", accountID: "g"),
             report(provider: "xai-oauth", accountID: "x"),
@@ -295,7 +296,7 @@ final class UsageDomainTests: XCTestCase {
 
         XCTAssertEqual(
             snapshot.providerUsage(now: timestamp).map(\.provider),
-            ["anthropic", "openai-codex", "xai-oauth", "cursor", "groq", "mistral"]
+            ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra", "groq", "mistral"]
         )
     }
 
@@ -436,14 +437,16 @@ final class UsageDomainTests: XCTestCase {
     func testProviderRegistryResolvesKnownIdsAndFallsBackToTheRawIdAndItsFirstLetter() {
         XCTAssertEqual(ProviderRegistry.displayName(for: "Anthropic"), "Claude")
         XCTAssertEqual(ProviderRegistry.badgeLetter(for: "openai-codex"), "O")
+        XCTAssertEqual(ProviderRegistry.displayName(for: "google-ai-ultra"), "Gemini")
+        XCTAssertEqual(ProviderRegistry.badgeLetter(for: "google-ai-ultra"), "E")
         XCTAssertEqual(ProviderRegistry.displayName(for: "mistral"), "mistral")
         XCTAssertEqual(ProviderRegistry.badgeLetter(for: "mistral"), "M")
     }
 
     func testRegistryRanksKnownProvidersInItsOrderThenUnknownOnesAlphabetically() {
-        let ids = ["mistral", "Cursor", "groq", "xai-oauth", "anthropic", "openai-codex"]
+        let ids = ["mistral", "google-ai-ultra", "Cursor", "groq", "xai-oauth", "anthropic", "openai-codex"]
 
-        XCTAssertEqual(ids.sorted(by: ProviderRegistry.ranksBefore), ["anthropic", "openai-codex", "xai-oauth", "Cursor", "groq", "mistral"])
+        XCTAssertEqual(ids.sorted(by: ProviderRegistry.ranksBefore), ["anthropic", "openai-codex", "xai-oauth", "Cursor", "google-ai-ultra", "groq", "mistral"])
     }
 
     func testAnAccountTakesTheStatusOfItsMostUrgentQuota() {
@@ -633,6 +636,50 @@ final class UsageDomainTests: XCTestCase {
             quota(id: "a", windowID: "monthly", windowLabel: "Monthly", durationMilliseconds: nil, label: "Cursor Models"),
             quota(id: "b", windowID: "monthly", windowLabel: "Monthly", durationMilliseconds: nil, label: "Cursor Models")
         ]), ["Models", "Models 2"])
+    }
+
+    func testGoogleAiUltraShortensLeadingGeminiPrefixKeepsFullSpokenNamesAndPicksMostUsedModel() throws {
+        func ultraQuota(_ id: String, _ label: String, remainingPercent: Double, status: UsageLimitStatus = .available) -> UsageQuotaDraft {
+            quota(
+                id: id,
+                windowID: "allowance",
+                windowLabel: "Allowance",
+                durationMilliseconds: nil,
+                resetsAt: later(hours: 240),
+                label: label,
+                status: status,
+                remainingPercent: remainingPercent
+            )
+        }
+        let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
+            report(provider: "google-ai-ultra", accountID: "sub-1", quotas: [
+                ultraQuota("gemini-4-hydrogen:tokens", "Gemini 4 Hydrogen", remainingPercent: 80),
+                ultraQuota("gemini-4-neon:tokens", "Gemini 4 Neon", remainingPercent: 40),
+                ultraQuota("gemini-4-carbon:tokens", "Gemini 4 Carbon", remainingPercent: 80),
+                ultraQuota("gemini-3.5-flash-lite:tokens", "Gemini 3.5 Flash-Lite", remainingPercent: 80)
+            ]),
+            // A second account with only one model answering still aligns into the same "4 Neon" column.
+            report(provider: "google-ai-ultra", accountID: "sub-2", quotas: [
+                ultraQuota("gemini-4-neon:tokens", "Gemini 4 Neon", remainingPercent: 0, status: .exhausted),
+                ultraQuota("gemma-4:tokens", "Gemma 4", remainingPercent: 90)
+            ])
+        ])
+
+        let usage = try XCTUnwrap(snapshot.providerUsage(now: timestamp).first)
+        let detail = try XCTUnwrap(snapshot.providerDetail(of: "google-ai-ultra", now: timestamp))
+
+        XCTAssertEqual(usage.provider, "google-ai-ultra")
+        XCTAssertEqual(usage.measured.map(\.quota.limitID), ["gemini-4-neon:tokens", "gemini-4-neon:tokens"])
+        XCTAssertEqual(try XCTUnwrap(usage.usedFraction), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(usage.spokenSummary, "Gemini 80% used across 2 accounts")
+        XCTAssertEqual(detail.windowColumns, ["4 Hydrogen", "4 Neon", "4 Carbon", "3.5 Flash-Lite", "Gemma 4"])
+        XCTAssertEqual(detail.accounts[0].windows.map(\.name.short), ["4 Hydrogen", "4 Neon", "4 Carbon", "3.5 Flash-Lite"])
+        XCTAssertEqual(detail.accounts[0].windows.map(\.name.spoken), ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"])
+        XCTAssertEqual(detail.accounts[1].windows.map(\.name.short), ["4 Neon", "Gemma 4"])
+        XCTAssertEqual(detail.accounts[1].urgency, .exhausted)
+        // Monthly allowance carries no 7d weekly window, so weekly idle-window hellos never fire for it.
+        XCTAssertNil(detail.accounts[0].weeklyWindow)
+        XCTAssertFalse(detail.accounts[0].startsNewWeek(after: timestamp.addingTimeInterval(-86_400)))
     }
 
     func testACountedNameNeverTakesANameAnotherQuotaAlreadyHasSoEveryWindowKeepsItsColumn() throws {

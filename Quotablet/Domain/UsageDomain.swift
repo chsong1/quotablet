@@ -1204,7 +1204,7 @@ enum UsageFormatting {
     // pools of Grok that all read "7d", take what their labels say besides the provider and the window. Quotas that still share a name
     // after that are counted, so every quota keeps a column of its own.
     static func windowNames(for quotas: [UsageQuota], provider: String) -> [WindowName] {
-        let shorts = quotas.map(shortLabel(for:))
+        let shorts = quotas.map { compactWindowLabel(for: $0, provider: provider) }
         let names = zip(quotas, shorts).map { quota, short in
             if shorts.filter({ $0 == short }).count > 1, let distinct = distinctName(of: quota, provider: provider) {
                 return WindowName(short: distinct, spoken: distinct)
@@ -1221,6 +1221,28 @@ enum UsageFormatting {
             taken.insert("\(name.short) \(count)")
             return WindowName(short: "\(name.short) \(count)", spoken: "\(name.spoken) \(count)")
         }
+    }
+
+    // OMP reports Google AI Ultra's monthly allowance per bundled model with no window duration, naming each row after the model
+    // (OMP packages/ai/src/usage/google-ai-ultra.ts), such as "Gemini 4 Hydrogen" or "Gemini 3.5 Flash-Lite". On the Gemini page,
+    // dropping the repeated leading "Gemini " keeps each card line and compact column legible while VoiceOver still reads the full model name.
+    private static func compactWindowLabel(for quota: UsageQuota, provider: String) -> String {
+        let short = shortLabel(for: quota)
+        guard
+            provider.lowercased() == "google-ai-ultra",
+            quota.window?.durationMilliseconds == nil
+        else { return short }
+        return strippingLeadingWord(ProviderRegistry.displayName(for: provider), from: short) ?? short
+    }
+
+    private static func strippingLeadingWord(_ word: String, from label: String) -> String? {
+        guard
+            let prefix = label.range(of: word, options: [.anchored, .caseInsensitive]),
+            prefix.upperBound < label.endIndex,
+            label[prefix.upperBound].isWhitespace
+        else { return nil }
+        let remainder = label[prefix.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? nil : remainder
     }
 
     // The shared pool is named for what it is. Its window length stays in the spoken name, and its reset time is on its row.
@@ -1318,6 +1340,7 @@ enum ProviderRegistry {
         Entry(id: "openai-codex", displayName: "Codex", badgeLetter: "O"),
         Entry(id: "xai-oauth", displayName: "Grok", badgeLetter: "G"),
         Entry(id: "cursor", displayName: "Cursor", badgeLetter: "U"),
+        Entry(id: "google-ai-ultra", displayName: "Gemini", badgeLetter: "E"),
     ]
 
     static func displayName(for providerID: String) -> String {

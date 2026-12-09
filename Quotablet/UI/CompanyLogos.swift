@@ -1,8 +1,8 @@
 import AppKit
 
-// The one kind of logo Quotablet ships: the mark of the company behind an account's email domain, whether its employer, its mail provider or its
-// privacy relay, for that account's badge. Each is a PNG in the app bundle, read from there and never from the network. The logos of the AI
-// providers stay files the user installs (`ProviderLogoCatalog`). Both kinds are drawn exactly as the file provides them.
+// Account identity logos: the mark of the company behind an account's email domain, whether its employer, its mail provider or its
+// privacy relay, for that account's badge. Each is a PNG in the app bundle, read from there and never from the network. Provider logos
+// are bundled and overridden through `ProviderLogoCatalog`. Both kinds are drawn exactly as the file provides them.
 enum CompanyLogos {
     // Any class of this module finds the bundle that holds its resources: the app, or the test bundle that compiles the same sources.
     private final class BundleLocator {}

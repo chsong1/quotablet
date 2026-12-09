@@ -1,7 +1,7 @@
 import AppKit
 
-// Quotablet ships no logos of the AI providers. Their owners do not license the marks with this project, so the app draws files the user installs.
-// The only logos it does ship are the marks of the companies behind an account's email domain (`CompanyLogos`), and it draws those through `ProviderLogo` too.
+// Quotablet bundles provider logos in its app resources and also reads optional overrides or extra logos from the user's Logos directory.
+// Company marks for account badges (`CompanyLogos`) are drawn through `ProviderLogo` too.
 
 enum LogoAppearance: Sendable {
     case dark
@@ -145,45 +145,79 @@ struct ProviderLogo: Sendable {
     }
 }
 
-// Every readable logo file of one directory, loaded once.
+// Every readable logo file of one directory, loaded once, with optional fallback layers (such as bundled logos under user overrides).
 struct ProviderLogoCatalog: Sendable {
-    static let empty = ProviderLogoCatalog(logos: [:])
+    private struct Layer: Sendable {
+        let logos: [String: ProviderLogo]
+        let names: Set<String>
 
-    private let logos: [String: ProviderLogo]
-    private let names: Set<String>
+        init(logos: [String: ProviderLogo]) {
+            self.logos = logos
+            names = Set(logos.keys)
+        }
 
-    private init(logos: [String: ProviderLogo]) {
-        self.logos = logos
-        names = Set(logos.keys)
+        func logo(for provider: String, appearance: LogoAppearance) -> ProviderLogo? {
+            LogoFile.name(provider: provider, appearance: appearance, among: names).flatMap { logos[$0] }
+        }
     }
 
-    init(loadingFrom directory: URL) {
+    // Any class of this module finds the bundle that holds its resources: the app, or the test bundle that compiles the same sources.
+    private final class BundleLocator {}
+
+    static let empty = ProviderLogoCatalog(layers: [])
+
+    // Provider logos bundled inside the app, loaded once on first use. Account identity logos (`company-*`) stay separate in `CompanyLogos`.
+    static let bundled: ProviderLogoCatalog = {
+        guard let directory = Bundle(for: BundleLocator.self).resourceURL else { return .empty }
+        return ProviderLogoCatalog(loadingFrom: directory, excludingPrefix: "company-")
+    }()
+
+    private let layers: [Layer]
+
+    private init(layers: [Layer]) {
+        self.layers = layers
+    }
+
+    init(loadingFrom directory: URL, excludingPrefix: String? = nil) {
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         var logos: [String: ProviderLogo] = [:]
         for name in entries where name.hasSuffix(".pdf") || name.hasSuffix(".png") {
+            if let excludingPrefix, name.hasPrefix(excludingPrefix) { continue }
             logos[name] = ProviderLogo(contentsOf: directory.appendingPathComponent(name))
         }
-        self.init(logos: logos)
+        self.init(layers: logos.isEmpty ? [] : [Layer(logos: logos)])
+    }
+
+    func fallingBack(to fallback: ProviderLogoCatalog) -> ProviderLogoCatalog {
+        ProviderLogoCatalog(layers: layers + fallback.layers)
     }
 
     func logo(for provider: String, appearance: LogoAppearance) -> ProviderLogo? {
-        LogoFile.name(provider: provider, appearance: appearance, among: names).flatMap { logos[$0] }
+        for layer in layers {
+            if let logo = layer.logo(for: provider, appearance: appearance) {
+                return logo
+            }
+        }
+        return nil
     }
 }
 
-// Reads the directory again only when its modification date has changed since the last read.
-// There is no file watcher, so the caller decides how often to ask. The app never writes to the directory.
+// Reads the user's override directory again only when its modification date has changed since the last read,
+// falling back to bundled provider logos for anything the directory does not override.
 struct ProviderLogoLibrary {
     private struct Stamp: Equatable {
         let modified: Date?
     }
 
     let directoryURL: URL
-    private(set) var catalog = ProviderLogoCatalog.empty
+    private let bundled: ProviderLogoCatalog
+    private(set) var catalog: ProviderLogoCatalog
     private var lastRead: Stamp?
 
-    init(directoryURL: URL) {
+    init(directoryURL: URL, bundled: ProviderLogoCatalog = .empty) {
         self.directoryURL = directoryURL
+        self.bundled = bundled
+        catalog = bundled
     }
 
     // Says whether the catalog was replaced.
@@ -191,7 +225,7 @@ struct ProviderLogoLibrary {
         let stamp = Stamp(modified: modificationDate)
         guard stamp != lastRead else { return false }
         lastRead = stamp
-        catalog = ProviderLogoCatalog(loadingFrom: directoryURL)
+        catalog = ProviderLogoCatalog(loadingFrom: directoryURL).fallingBack(to: bundled)
         return true
     }
 
