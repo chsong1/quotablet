@@ -254,6 +254,12 @@ enum GrokPoolIDs {
     static let productPrefix = "xai-oauth:product:"
 }
 
+// Antigravity CLI reports both native Gemini limits and third-party (Claude/GPT) limits for one account.
+// Gemini's weekly bucket is the account's primary capacity quota, so exhausting third-party models does not override it.
+enum AntigravityQuotaIDs {
+    static let geminiWeekly = "gemini-weekly"
+}
+
 struct UsageQuota: Codable, Equatable, Identifiable, Sendable {
     let id: QuotaRowID
     let limitID: String
@@ -312,6 +318,11 @@ struct UsageQuota: Codable, Equatable, Identifiable, Sendable {
 
     // The weekly credit pool that Grok's products share.
     var isSharedPool: Bool { limitID == GrokPoolIDs.pool }
+
+    // Antigravity's native Gemini weekly limit, which stands as the provider's default capacity quota ahead of third-party buckets.
+    var isAntigravityPrimary: Bool {
+        limitID == AntigravityQuotaIDs.geminiWeekly && scope?.provider.lowercased() == ProviderRegistry.antigravityID
+    }
 
     // One product's use of the shared pool, such as "Cursor (Weekly)". The product draws on the pool and has no limit of its own. OMP gives the row
     // a remaining amount too, but that is only the rest of 100%, so nothing reads it: what is left belongs to the pool.
@@ -374,6 +385,28 @@ struct UsageReport: Codable, Equatable, Identifiable, Sendable {
     func isStale(at now: Date) -> Bool {
         UsageFreshness(origin: nil, fetchedAt: fetchedAt, refreshStatus: .idle).isStale(at: now)
     }
+
+    var asDraft: UsageReportDraft {
+        UsageReportDraft(
+            provider: provider,
+            sourceAccount: sourceAccount,
+            privateDisplayLabel: privateDisplayLabel,
+            emailDomain: emailDomain,
+            fetchedAt: fetchedAt,
+            resetCredits: resetCredits,
+            quotas: quotas.map {
+                UsageQuotaDraft(
+                    id: $0.limitID,
+                    label: $0.label,
+                    scope: $0.scope,
+                    window: $0.window,
+                    amount: $0.amount,
+                    status: $0.status,
+                    resetsAt: $0.resetsAt
+                )
+            }
+        )
+    }
 }
 
 // Why an account that OMP lists has no report on the panel.
@@ -394,6 +427,14 @@ enum AccountProblemKind: String, Codable, Equatable, Sendable {
         switch self {
         case .disconnected: "Sign in again in OMP"
         case .noUsageData: "Signed in, but OMP returned no usage"
+        }
+    }
+
+    func hint(for provider: String) -> String {
+        guard provider.lowercased() == ProviderRegistry.antigravityID else { return hint }
+        return switch self {
+        case .disconnected: "Sign in again in Antigravity CLI"
+        case .noUsageData: "Signed in, but Antigravity CLI returned no usage"
         }
     }
 }
@@ -655,6 +696,32 @@ extension UsageSnapshot {
     // When the oldest report was fetched, which makes it the oldest figure the panel shows. Nil when no report says.
     var oldestReportFetchedAt: Date? { reports.compactMap(\.fetchedAt).min() }
 
+    // Combines snapshots from separate sources (such as OMP and Antigravity CLI) into one snapshot with consistent row identities.
+    static func merging(_ snapshots: [UsageSnapshot]) -> UsageSnapshot? {
+        guard let first = snapshots.first else { return nil }
+        if snapshots.count == 1 { return first }
+        let generatedAt = snapshots.map(\.generatedAt).max() ?? first.generatedAt
+        let receivedAt = snapshots.map(\.receivedAt).max() ?? first.receivedAt
+        let drafts = snapshots.flatMap { $0.reports.map(\.asDraft) }
+        let problems = snapshots.flatMap(\.accountProblems)
+        return UsageSnapshot(
+            generatedAt: generatedAt,
+            receivedAt: receivedAt,
+            reportDrafts: drafts,
+            accountProblems: problems
+        )
+    }
+
+    // Keeps only reports and problem accounts whose provider satisfies `predicate`, preserving timestamps.
+    func filteringProviders(_ predicate: (String) -> Bool) -> UsageSnapshot {
+        UsageSnapshot(
+            generatedAt: generatedAt,
+            receivedAt: receivedAt,
+            reportDrafts: reports.filter { predicate($0.provider) }.map(\.asDraft),
+            accountProblems: accountProblems.filter { predicate($0.provider) }
+        )
+    }
+
     // One entry for each provider that has a report or a problem account, in the registry's order.
     func providerUsage(now: Date) -> [ProviderUsage] {
         let accountsByProvider = Dictionary(grouping: reports, by: \.provider)
@@ -681,11 +748,14 @@ extension UsageSnapshot {
     // The one quota that stands for an account's whole limit: the longest window that is not narrowed to a scope such as a model.
     // A product's use of the shared pool is no limit, so it is never picked, whatever its share. Grok's weekly pool comes ahead of every other quota,
     // as in OMP's own capacity policy for the provider, so the legacy monthly counter that can stand beside it does not outrank it by being longer.
+    // Likewise, Antigravity's Gemini weekly bucket stands as its primary capacity quota ahead of third-party (Claude/GPT) buckets.
     private func capacityQuota(of report: UsageReport) -> SelectedQuota? {
         let candidates = report.limits
             .filter { $0.amount?.progress != nil && !$0.isScoped }
             .map { SelectedQuota(report: report, quota: $0) }
-        return candidates.first { $0.quota.isSharedPool } ?? candidates.min(by: Self.isBetterCapacityQuota)
+        return candidates.first { $0.quota.isSharedPool }
+            ?? candidates.first { $0.quota.isAntigravityPrimary }
+            ?? candidates.min(by: Self.isBetterCapacityQuota)
     }
 
     // The longest window wins. Windows of one length go to the most used quota, then to the stable order.
@@ -941,7 +1011,7 @@ struct AccountDetail: Equatable, Sendable {
 
 // One account problem on its provider's page: a row with no windows and no bar.
 struct ProblemDetail: Equatable, Sendable {
-    var hint: String { problem.kind.hint }
+    var hint: String { problem.kind.hint(for: problem.provider) }
 
     let problem: AccountProblem
     // Order among the provider's problems as OMP listed them, counted from 1.
@@ -1204,23 +1274,64 @@ enum UsageFormatting {
     // pools of Grok that all read "7d", take what their labels say besides the provider and the window. Quotas that still share a name
     // after that are counted, so every quota keeps a column of its own.
     static func windowNames(for quotas: [UsageQuota], provider: String) -> [WindowName] {
-        let shorts = quotas.map { compactWindowLabel(for: $0, provider: provider) }
-        let names = zip(quotas, shorts).map { quota, short in
-            if shorts.filter({ $0 == short }).count > 1, let distinct = distinctName(of: quota, provider: provider) {
-                return WindowName(short: distinct, spoken: distinct)
+        let initial: [WindowName]
+        if provider.lowercased() == ProviderRegistry.antigravityID {
+            initial = quotas.map(antigravityWindowName(for:))
+        } else {
+            let shorts = quotas.map { compactWindowLabel(for: $0, provider: provider) }
+            initial = zip(quotas, shorts).map { quota, short in
+                if shorts.filter({ $0 == short }).count > 1, let distinct = distinctName(of: quota, provider: provider) {
+                    return WindowName(short: distinct, spoken: distinct)
+                }
+                return WindowName(short: short, spoken: spokenLabel(for: quota))
             }
-            return WindowName(short: short, spoken: spokenLabel(for: quota))
         }
         // A count must not land on a name a later quota already has, such as "Build 2", so every first name is reserved up front.
-        var taken = Set(names.map(\.short))
+        var taken = Set(initial.map(\.short))
         var kept: Set<String> = []
-        return names.map { name in
+        return initial.map { name in
             if kept.insert(name.short).inserted { return name }
             var count = 2
             while taken.contains("\(name.short) \(count)") { count += 1 }
             taken.insert("\(name.short) \(count)")
             return WindowName(short: "\(name.short) \(count)", spoken: "\(name.spoken) \(count)")
         }
+    }
+
+    // Antigravity CLI groups models (such as "Gemini Models" and "Claude and GPT models"), each with its own weekly and 5-hour buckets.
+    // Keeping both the shortened group name and the window length (such as "Gemini 7d" and "Claude/GPT 5h") prevents equal-length windows
+    // across groups from colliding while keeping every card label compact and VoiceOver descriptive.
+    private static func antigravityWindowName(for quota: UsageQuota) -> WindowName {
+        let group = antigravityGroupPrefix(of: quota)
+        let compactGroup = compactAntigravityGroup(group)
+        let compactWindow = compactDuration(milliseconds: quota.window?.durationMilliseconds)
+        let spokenWindow = spokenDuration(milliseconds: quota.window?.durationMilliseconds)
+        let short = [compactGroup, compactWindow].compactMap { $0 }.joined(separator: " ")
+        let spoken = [group, spokenWindow].compactMap { $0 }.joined(separator: " ")
+        return WindowName(
+            short: short.isEmpty ? quota.label : short,
+            spoken: spoken.isEmpty ? quota.label : spoken
+        )
+    }
+
+    private static func antigravityGroupPrefix(of quota: UsageQuota) -> String? {
+        var text = quota.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let windowLabel = quota.window?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+           !windowLabel.isEmpty,
+           let range = text.range(of: " \(windowLabel)", options: [.anchored, .backwards, .caseInsensitive]) {
+            text = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text.isEmpty ? nil : text
+    }
+
+    private static func compactAntigravityGroup(_ group: String?) -> String? {
+        guard var text = group else { return nil }
+        if let suffix = text.range(of: " models", options: [.anchored, .backwards, .caseInsensitive]) {
+            let trimmed = String(text[..<suffix.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { text = trimmed }
+        }
+        text = text.replacingOccurrences(of: " and ", with: "/", options: .caseInsensitive)
+        return text.isEmpty ? nil : text
     }
 
     // OMP reports Google AI Ultra's monthly allowance per bundled model with no window duration, naming each row after the model
@@ -1328,6 +1439,8 @@ enum UsageFormatting {
 }
 
 enum ProviderRegistry {
+    static let antigravityID = "antigravity"
+
     private struct Entry: Sendable {
         let id: String
         let displayName: String
@@ -1341,6 +1454,7 @@ enum ProviderRegistry {
         Entry(id: "xai-oauth", displayName: "Grok", badgeLetter: "G"),
         Entry(id: "cursor", displayName: "Cursor", badgeLetter: "U"),
         Entry(id: "google-ai-ultra", displayName: "Gemini", badgeLetter: "E"),
+        Entry(id: antigravityID, displayName: "Antigravity", badgeLetter: "A"),
     ]
 
     static func displayName(for providerID: String) -> String {

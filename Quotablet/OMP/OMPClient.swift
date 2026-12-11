@@ -9,6 +9,42 @@ struct CLIConfiguration: Equatable, Sendable {
         self.executablePath = executablePath
         self.homeDirectory = homeDirectory
     }
+
+    func processEnvironment(for executable: URL) -> [String: String] {
+        let home = homeDirectory.standardizedFileURL
+        let pathCandidates = [
+            executable.deletingLastPathComponent().path,
+            home.appendingPathComponent(".local/bin").path,
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ]
+        var seen = Set<String>()
+        let path = pathCandidates.filter { seen.insert($0).inserted }.joined(separator: ":")
+        var environment = ProcessInfo.processInfo.environment
+        environment["HOME"] = home.path
+        environment["PWD"] = home.path
+        environment["PATH"] = path
+        return environment
+    }
+
+    static func expandingHome(in path: String, home: URL) -> String {
+        guard path == "~" || path.hasPrefix("~/") else { return path }
+        let suffix = path == "~" ? "" : String(path.dropFirst(2))
+        return home.appending(path: suffix).standardizedFileURL.path
+    }
+}
+
+enum CLIProcessError: Error, Equatable, Sendable {
+    case launchFailed
+    case commandFailed(Int32, stderrSnippet: Data)
+    case timedOut
+    case outputTooLarge
+    case cancelled
 }
 
 enum OMPClientError: Error, Equatable, LocalizedError, Sendable {
@@ -49,15 +85,17 @@ struct OMPClient: Sendable {
 
     func fetch(configuration: CLIConfiguration) async throws -> UsageSnapshot {
         let executable = try resolveExecutable(configuration: configuration)
-        let environment = processEnvironment(configuration: configuration, executable: executable)
-        let invocation = ProcessInvocation(
+        let environment = configuration.processEnvironment(for: executable)
+        let invocation = CLIProcessInvocation(
+            queueLabel: "com.quotablet.omp-process",
             executableURL: executable,
             workingDirectory: configuration.homeDirectory,
             environment: environment,
+            arguments: ["usage", "--json"],
             maximumOutputBytes: Self.maximumOutputBytes,
             timeout: Self.timeout
         )
-        let data = try await invocation.run()
+        let data = try await Self.run(invocation)
         return try Self.decode(data, receivedAt: Date())
     }
 
@@ -65,8 +103,9 @@ struct OMPClient: Sendable {
     // selection decides which account answers, so the caller names the provider, not the account.
     func sayHello(provider: String, configuration: CLIConfiguration) async throws {
         let executable = try resolveExecutable(configuration: configuration)
-        let environment = processEnvironment(configuration: configuration, executable: executable)
-        let invocation = ProcessInvocation(
+        let environment = configuration.processEnvironment(for: executable)
+        let invocation = CLIProcessInvocation(
+            queueLabel: "com.quotablet.omp-process",
             executableURL: executable,
             workingDirectory: configuration.homeDirectory,
             environment: environment,
@@ -74,7 +113,15 @@ struct OMPClient: Sendable {
             maximumOutputBytes: 256 * 1024,
             timeout: 60
         )
-        _ = try await invocation.run()
+        _ = try await Self.run(invocation)
+    }
+
+    private static func run(_ invocation: CLIProcessInvocation) async throws -> Data {
+        do {
+            return try await invocation.run()
+        } catch let error as CLIProcessError {
+            throw OMPClientError(processError: error)
+        }
     }
 
     static func decode(_ data: Data, receivedAt: Date = Date()) throws -> UsageSnapshot {
@@ -218,7 +265,7 @@ struct OMPClient: Sendable {
 
     private func resolveExecutable(configuration: CLIConfiguration) throws -> URL {
         if let configuredPath = configuration.executablePath {
-            let expandedPath = Self.expandingHome(in: configuredPath, home: configuration.homeDirectory)
+            let expandedPath = CLIConfiguration.expandingHome(in: configuredPath, home: configuration.homeDirectory)
             guard FileManager.default.isExecutableFile(atPath: expandedPath) else {
                 throw OMPClientError.configuredExecutableUnavailable
             }
@@ -238,33 +285,17 @@ struct OMPClient: Sendable {
         }
         return URL(fileURLWithPath: path).standardizedFileURL
     }
+}
 
-    private func processEnvironment(configuration: CLIConfiguration, executable: URL) -> [String: String] {
-        let home = configuration.homeDirectory.standardizedFileURL
-        let pathCandidates = [
-            executable.deletingLastPathComponent().path,
-            home.appendingPathComponent(".local/bin").path,
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/opt/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin"
-        ]
-        var seen = Set<String>()
-        let path = pathCandidates.filter { seen.insert($0).inserted }.joined(separator: ":")
-        var environment = ProcessInfo.processInfo.environment
-        environment["HOME"] = home.path
-        environment["PWD"] = home.path
-        environment["PATH"] = path
-        return environment
-    }
-
-    private static func expandingHome(in path: String, home: URL) -> String {
-        guard path == "~" || path.hasPrefix("~/") else { return path }
-        let suffix = path == "~" ? "" : String(path.dropFirst(2))
-        return home.appending(path: suffix).standardizedFileURL.path
+private extension OMPClientError {
+    init(processError: CLIProcessError) {
+        switch processError {
+        case .launchFailed: self = .launchFailed
+        case .commandFailed(let status, _): self = .commandFailed(status)
+        case .timedOut: self = .timedOut
+        case .outputTooLarge: self = .outputTooLarge
+        case .cancelled: self = .cancelled
+        }
     }
 }
 
@@ -436,8 +467,10 @@ private struct OMPWireInstant: Decodable {
     }
 }
 
-private final class ProcessInvocation: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.quotablet.omp-process", qos: .utility)
+final class CLIProcessInvocation: @unchecked Sendable {
+    private static let maximumStderrSnippetBytes = 4 * 1024
+
+    private let queue: DispatchQueue
     private let cancellationLock = NSLock()
     private let executableURL: URL
     private let workingDirectory: URL
@@ -454,21 +487,24 @@ private final class ProcessInvocation: @unchecked Sendable {
     private var timeoutSource: DispatchSourceTimer?
     private var escalationSource: DispatchSourceTimer?
     private var output = Data()
+    private var stderrSnippet = Data()
     private var exitStatus: Int32?
     private var stdoutEOF = false
     private var stderrEOF = false
-    private var failure: OMPClientError?
+    private var failure: CLIProcessError?
     private var didStart = false
     private var didFinish = false
 
     init(
+        queueLabel: String,
         executableURL: URL,
         workingDirectory: URL,
         environment: [String: String],
-        arguments: [String] = ["usage", "--json"],
+        arguments: [String],
         maximumOutputBytes: Int,
         timeout: TimeInterval
     ) {
+        self.queue = DispatchQueue(label: queueLabel, qos: .utility)
         self.executableURL = executableURL
         self.workingDirectory = workingDirectory
         self.environment = environment
@@ -567,6 +603,10 @@ private final class ProcessInvocation: @unchecked Sendable {
             finishIfComplete()
             return
         }
+        let remaining = Self.maximumStderrSnippetBytes - stderrSnippet.count
+        if remaining > 0 {
+            stderrSnippet.append(data.prefix(remaining))
+        }
     }
 
     private func receiveExit(_ status: Int32) {
@@ -590,11 +630,11 @@ private final class ProcessInvocation: @unchecked Sendable {
         if exitStatus == 0 {
             finish(.success(output))
         } else {
-            finish(.failure(.commandFailed(exitStatus)))
+            finish(.failure(.commandFailed(exitStatus, stderrSnippet: stderrSnippet)))
         }
     }
 
-    private func abort(_ error: OMPClientError) {
+    private func abort(_ error: CLIProcessError) {
         guard !didFinish else { return }
         if failure == nil { failure = error }
         guard didStart, let process else {
@@ -630,7 +670,7 @@ private final class ProcessInvocation: @unchecked Sendable {
         return cancellationRequested
     }
 
-    private func finish(_ result: Result<Data, OMPClientError>) {
+    private func finish(_ result: Result<Data, CLIProcessError>) {
         guard !didFinish else { return }
         didFinish = true
         timeoutSource?.cancel()

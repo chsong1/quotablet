@@ -281,7 +281,7 @@ final class ProviderLogoLibraryTests: XCTestCase {
 @MainActor
 final class UsageStoreLogosTests: XCTestCase {
     func testBundledProviderLogosLoadForEveryRegisteredProviderAndExcludeCompanyBadges() {
-        for provider in ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra"] {
+        for provider in ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra", "antigravity"] {
             XCTAssertNotNil(ProviderLogoCatalog.bundled.logo(for: provider, appearance: .dark), "\(provider) on dark")
             XCTAssertNotNil(ProviderLogoCatalog.bundled.logo(for: provider, appearance: .light), "\(provider) on light")
         }

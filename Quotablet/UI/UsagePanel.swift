@@ -29,12 +29,26 @@ struct MenuBarLabel: View {
 }
 
 struct UsagePanel: View {
+    private enum CLITarget {
+        case omp
+        case antigravity
+    }
+
     @Bindable var store: UsageStore
-    @State private var isChoosingCLI = false
+    @State private var choosingCLI: CLITarget?
     @State private var selectionError: String?
     @State private var route = PanelRoute.flower
     @Namespace private var heroNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isChoosingCLI: Binding<Bool> {
+        Binding(
+            get: { choosingCLI != nil },
+            set: { presented in
+                if !presented { choosingCLI = nil }
+            }
+        )
+    }
 
     var body: some View {
         panel(now: store.presentationDate)
@@ -45,16 +59,25 @@ struct UsagePanel: View {
             route = route.resolved(in: store.snapshot)
         }
         .fileImporter(
-            isPresented: $isChoosingCLI,
+            isPresented: isChoosingCLI,
             allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
+            let target = choosingCLI
+            choosingCLI = nil
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                Task { await store.setCLIPath(url.path) }
+                switch target {
+                case .antigravity:
+                    Task { await store.setAntigravityCLIPath(url.path) }
+                case .omp, nil:
+                    Task { await store.setCLIPath(url.path) }
+                }
             case .failure:
-                selectionError = "The OMP executable was not changed."
+                selectionError = target == .antigravity
+                    ? "The Antigravity CLI executable was not changed."
+                    : "The OMP executable was not changed."
             }
         }
     }
@@ -64,6 +87,9 @@ struct UsagePanel: View {
             header(now: now)
             Divider().opacity(0.65)
             if let error = store.lastError {
+                NoticeRow(text: error.localizedDescription, symbol: "exclamationmark.triangle.fill", color: .orange)
+            }
+            if let error = store.antigravityError {
                 NoticeRow(text: error.localizedDescription, symbol: "exclamationmark.triangle.fill", color: .orange)
             }
             if store.persistenceWarning {
@@ -101,7 +127,7 @@ struct UsagePanel: View {
             .buttonStyle(.plain)
             .disabled(store.isRefreshing)
             .accessibilityLabel("Refresh usage now")
-            .help("Fetch the latest usage reports from OMP.")
+            .help("Fetch the latest usage reports from OMP and Antigravity CLI.")
             .keyboardShortcut("r", modifiers: .command)
             moreMenu
         }
@@ -129,19 +155,19 @@ struct UsagePanel: View {
                 detail: "Usage appears here when OMP returns its current reports."
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if store.lastError != nil {
+        } else if store.lastError != nil || store.antigravityError != nil {
             EmptyState(
                 symbol: "terminal",
                 title: "Usage is unavailable",
-                detail: "Choose the OMP executable or retry after it is available.",
-                action: (label: "Choose OMP…", perform: chooseCLI)
+                detail: "Choose the OMP or Antigravity CLI executable, or retry after one is available.",
+                action: (label: "Choose OMP…", perform: chooseOMPCLI)
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             EmptyState(
                 symbol: "chart.bar.xaxis",
                 title: "Waiting for usage",
-                detail: "Quotablet reads usage from your local OMP installation."
+                detail: "Quotablet reads usage from your local OMP and Antigravity CLI installations."
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -192,16 +218,25 @@ struct UsagePanel: View {
         withAnimation(routeAnimation) { route = .flower }
     }
 
-    // What the panel does besides showing usage: where OMP comes from, which providers the menu bar shows, and quitting. A menu bar app
+    // What the panel does besides showing usage: where OMP and Antigravity CLI come from, which providers the menu bar shows, and quitting. A menu bar app
     // has no Dock icon and no app menu, so this menu is the one place to quit with the pointer.
     private var moreMenu: some View {
         Menu {
             Text(store.executablePath == nil ? "OMP: automatic discovery" : "OMP: custom path")
-            Button("Choose OMP…", action: chooseCLI)
+            Button("Choose OMP…", action: chooseOMPCLI)
                 .help("Select the executable used for omp usage --json.")
             if store.executablePath != nil {
                 Button("Use Automatic Discovery") {
                     Task { await store.setCLIPath(nil) }
+                }
+            }
+            Divider()
+            Text(store.antigravityExecutablePath == nil ? "Antigravity: automatic discovery" : "Antigravity: custom path")
+            Button("Choose Antigravity CLI…", action: chooseAntigravityCLI)
+                .help("Select the executable used for agy usage --json.")
+            if store.antigravityExecutablePath != nil {
+                Button("Use Automatic Antigravity Discovery") {
+                    Task { await store.setAntigravityCLIPath(nil) }
                 }
             }
             let providers = store.snapshot?.providerUsage(now: store.presentationDate) ?? []
@@ -227,7 +262,7 @@ struct UsagePanel: View {
         .fixedSize()
         .frame(width: 30, height: 30)
         .accessibilityLabel("More")
-        .help("Choose OMP, start idle windows, pick the providers in the menu bar, or quit Quotablet.")
+        .help("Choose OMP or Antigravity CLI, start idle windows, pick the providers in the menu bar, or quit Quotablet.")
     }
 
     private func showsInMenuBar(_ provider: String) -> Binding<Bool> {
@@ -253,8 +288,13 @@ struct UsagePanel: View {
             .accessibilityHidden(true)
     }
 
-    private func chooseCLI() {
-        isChoosingCLI = true
+    private func chooseOMPCLI() {
+        choosingCLI = .omp
+        selectionError = nil
+    }
+
+    private func chooseAntigravityCLI() {
+        choosingCLI = .antigravity
         selectionError = nil
     }
 

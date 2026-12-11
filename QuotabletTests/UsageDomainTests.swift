@@ -286,6 +286,7 @@ final class UsageDomainTests: XCTestCase {
     func testProvidersFollowTheRegistryOrderWithUnknownOnesLastAndAlphabetical() {
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(provider: "mistral", accountID: "m"),
+            report(provider: "antigravity", accountID: "ag"),
             report(provider: "google-ai-ultra", accountID: "u"),
             report(provider: "cursor", accountID: "c"),
             report(provider: "groq", accountID: "g"),
@@ -296,7 +297,7 @@ final class UsageDomainTests: XCTestCase {
 
         XCTAssertEqual(
             snapshot.providerUsage(now: timestamp).map(\.provider),
-            ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra", "groq", "mistral"]
+            ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra", "antigravity", "groq", "mistral"]
         )
     }
 
@@ -439,14 +440,16 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(ProviderRegistry.badgeLetter(for: "openai-codex"), "O")
         XCTAssertEqual(ProviderRegistry.displayName(for: "google-ai-ultra"), "Gemini")
         XCTAssertEqual(ProviderRegistry.badgeLetter(for: "google-ai-ultra"), "E")
+        XCTAssertEqual(ProviderRegistry.displayName(for: "antigravity"), "Antigravity")
+        XCTAssertEqual(ProviderRegistry.badgeLetter(for: "antigravity"), "A")
         XCTAssertEqual(ProviderRegistry.displayName(for: "mistral"), "mistral")
         XCTAssertEqual(ProviderRegistry.badgeLetter(for: "mistral"), "M")
     }
 
     func testRegistryRanksKnownProvidersInItsOrderThenUnknownOnesAlphabetically() {
-        let ids = ["mistral", "google-ai-ultra", "Cursor", "groq", "xai-oauth", "anthropic", "openai-codex"]
+        let ids = ["mistral", "antigravity", "google-ai-ultra", "Cursor", "groq", "xai-oauth", "anthropic", "openai-codex"]
 
-        XCTAssertEqual(ids.sorted(by: ProviderRegistry.ranksBefore), ["anthropic", "openai-codex", "xai-oauth", "Cursor", "google-ai-ultra", "groq", "mistral"])
+        XCTAssertEqual(ids.sorted(by: ProviderRegistry.ranksBefore), ["anthropic", "openai-codex", "xai-oauth", "Cursor", "google-ai-ultra", "antigravity", "groq", "mistral"])
     }
 
     func testAnAccountTakesTheStatusOfItsMostUrgentQuota() {

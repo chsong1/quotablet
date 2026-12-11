@@ -3,25 +3,33 @@ import Foundation
 
 struct PersistedSettings: Codable, Equatable, Sendable {
     var executablePath: String?
+    var antigravityExecutablePath: String?
     // Providers the user took out of the menu bar, by provider id. The panel still shows them.
     var hiddenMenuBarProviders: Set<String>
     // Whether Quotablet sends a hello when a provider has a window OMP has not started yet.
     var startsIdleWindows: Bool
 
-    init(executablePath: String?, hiddenMenuBarProviders: Set<String> = [], startsIdleWindows: Bool = false) {
+    init(
+        executablePath: String?,
+        antigravityExecutablePath: String? = nil,
+        hiddenMenuBarProviders: Set<String> = [],
+        startsIdleWindows: Bool = false
+    ) {
         self.executablePath = executablePath
+        self.antigravityExecutablePath = antigravityExecutablePath
         self.hiddenMenuBarProviders = hiddenMenuBarProviders
         self.startsIdleWindows = startsIdleWindows
     }
 
     private enum CodingKeys: String, CodingKey {
-        case executablePath, hiddenMenuBarProviders, startsIdleWindows
+        case executablePath, antigravityExecutablePath, hiddenMenuBarProviders, startsIdleWindows
     }
 
     // Settings saved before providers could be hidden hide none, and one saved before idle windows could start starts none.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         executablePath = try container.decodeIfPresent(String.self, forKey: .executablePath)
+        antigravityExecutablePath = try container.decodeIfPresent(String.self, forKey: .antigravityExecutablePath)
         hiddenMenuBarProviders = Set((try? container.decodeIfPresent([String].self, forKey: .hiddenMenuBarProviders)) ?? [])
         startsIdleWindows = (try? container.decodeIfPresent(Bool.self, forKey: .startsIdleWindows)) ?? false
     }
@@ -30,6 +38,7 @@ struct PersistedSettings: Codable, Equatable, Sendable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(executablePath, forKey: .executablePath)
+        try container.encodeIfPresent(antigravityExecutablePath, forKey: .antigravityExecutablePath)
         if !hiddenMenuBarProviders.isEmpty {
             try container.encode(hiddenMenuBarProviders.sorted(), forKey: .hiddenMenuBarProviders)
         }

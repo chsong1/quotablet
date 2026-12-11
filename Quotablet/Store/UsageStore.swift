@@ -8,15 +8,20 @@ enum UsagePolicy {
 @MainActor
 @Observable
 final class UsageStore {
-    private enum RefreshOutcome: Sendable {
-        case success(UsageSnapshot)
-        case failure(OMPClientError)
+    private struct RefreshOutcome: Sendable {
+        let omp: Result<UsageSnapshot, OMPClientError>
+        let antigravity: Result<UsageSnapshot, AntigravityClientError>?
+    }
+
+    private struct CLIPaths: Equatable, Sendable {
+        var omp: String?
+        var antigravity: String?
     }
 
     private enum RefreshState {
         case idle
         case running(id: UUID, task: Task<RefreshOutcome, Never>)
-        case reconfiguring(id: UUID, task: Task<RefreshOutcome, Never>?, requestedPath: String?)
+        case reconfiguring(id: UUID, task: Task<RefreshOutcome, Never>?, requestedPaths: CLIPaths)
         case stopped
     }
 
@@ -24,8 +29,10 @@ final class UsageStore {
     private(set) var snapshot: UsageSnapshot?
     private(set) var snapshotOrigin: UsageSnapshotOrigin?
     private(set) var lastError: OMPClientError?
+    private(set) var antigravityError: AntigravityClientError?
     private(set) var persistenceWarning = false
     private(set) var executablePath: String?
+    private(set) var antigravityExecutablePath: String?
     private(set) var hiddenMenuBarProviders: Set<String> = []
     // Whether a refresh that finds a window OMP has not started sends the hello that starts it.
     private(set) var startsIdleWindows = false
@@ -35,6 +42,7 @@ final class UsageStore {
 
     @ObservationIgnored private let persistence: AppPersistence
     @ObservationIgnored private let fetcher: @Sendable (CLIConfiguration) async throws -> UsageSnapshot
+    @ObservationIgnored private let antigravityFetcher: (@Sendable (CLIConfiguration) async throws -> UsageSnapshot)?
     // The command a hello runs. A test replaces it; the app sends through OMP.
     @ObservationIgnored var helloSender: @Sendable (String, CLIConfiguration) async throws -> Void = { provider, configuration in
         try await OMPClient().sayHello(provider: provider, configuration: configuration)
@@ -57,14 +65,23 @@ final class UsageStore {
         persistence: AppPersistence = AppPersistence(),
         schedulerInterval: Duration = .seconds(UsagePolicy.refreshIntervalSeconds),
         presentationInterval: Duration = .seconds(30),
-        fetcher: (@Sendable (CLIConfiguration) async throws -> UsageSnapshot)? = nil
+        fetcher: (@Sendable (CLIConfiguration) async throws -> UsageSnapshot)? = nil,
+        antigravityFetcher: (@Sendable (CLIConfiguration) async throws -> UsageSnapshot)? = nil
     ) {
         self.persistence = persistence
         self.schedulerInterval = schedulerInterval
         self.presentationInterval = presentationInterval
         logoLibrary = ProviderLogoLibrary(directoryURL: persistence.logosDirectoryURL, bundled: .bundled)
-        self.fetcher = fetcher ?? { configuration in
-            try await OMPClient().fetch(configuration: configuration)
+        if let fetcher {
+            self.fetcher = fetcher
+            self.antigravityFetcher = antigravityFetcher
+        } else {
+            self.fetcher = { configuration in
+                try await OMPClient().fetch(configuration: configuration)
+            }
+            self.antigravityFetcher = antigravityFetcher ?? { configuration in
+                try await AntigravityClient().fetch(configuration: configuration)
+            }
         }
     }
 
@@ -104,7 +121,7 @@ final class UsageStore {
 
     private var refreshStatus: UsageRefreshStatus {
         if isRefreshing { return .refreshing }
-        return lastError != nil ? .failed : .idle
+        return (lastError != nil || antigravityError != nil) ? .failed : .idle
     }
 
     private func freshness(fetchedAt: Date?) -> UsageFreshness {
@@ -118,6 +135,7 @@ final class UsageStore {
         guard !isShuttingDown else { return }
 
         executablePath = Self.normalizedPath(stored.settings.executablePath)
+        antigravityExecutablePath = Self.normalizedPath(stored.settings.antigravityExecutablePath)
         hiddenMenuBarProviders = stored.settings.hiddenMenuBarProviders
         startsIdleWindows = stored.settings.startsIdleWindows
         reloadLogosIfChanged()
@@ -162,15 +180,41 @@ final class UsageStore {
             await accept(outcome, for: id)
         case .idle:
             let id = UUID()
-            let configuration = CLIConfiguration(executablePath: executablePath)
+            let ompConfiguration = CLIConfiguration(executablePath: executablePath)
+            let agyConfiguration = CLIConfiguration(executablePath: antigravityExecutablePath)
             let fetcher = self.fetcher
+            let antigravityFetcher = self.antigravityFetcher
             let task = Task.detached(priority: .utility) { () -> RefreshOutcome in
-                do {
-                    return .success(try await fetcher(configuration))
-                } catch let error as OMPClientError {
-                    return .failure(error)
-                } catch {
-                    return .failure(.invalidResponse)
+                if let antigravityFetcher {
+                    async let ompResult: Result<UsageSnapshot, OMPClientError> = {
+                        do {
+                            return .success(try await fetcher(ompConfiguration))
+                        } catch let error as OMPClientError {
+                            return .failure(error)
+                        } catch {
+                            return .failure(.invalidResponse)
+                        }
+                    }()
+                    async let agyResult: Result<UsageSnapshot, AntigravityClientError> = {
+                        do {
+                            return .success(try await antigravityFetcher(agyConfiguration))
+                        } catch let error as AntigravityClientError {
+                            return .failure(error)
+                        } catch {
+                            return .failure(.invalidResponse)
+                        }
+                    }()
+                    return RefreshOutcome(omp: await ompResult, antigravity: await agyResult)
+                } else {
+                    let ompResult: Result<UsageSnapshot, OMPClientError>
+                    do {
+                        ompResult = .success(try await fetcher(ompConfiguration))
+                    } catch let error as OMPClientError {
+                        ompResult = .failure(error)
+                    } catch {
+                        ompResult = .failure(.invalidResponse)
+                    }
+                    return RefreshOutcome(omp: ompResult, antigravity: nil)
                 }
             }
             refreshState = .running(id: id, task: task)
@@ -202,24 +246,39 @@ final class UsageStore {
     }
 
     func setCLIPath(_ path: String?) async {
-        guard !isShuttingDown else { return }
         let normalized = Self.normalizedPath(path)
+        await reconfigureCLIPaths { $0.omp = normalized }
+    }
+
+    func setAntigravityCLIPath(_ path: String?) async {
+        let normalized = Self.normalizedPath(path)
+        await reconfigureCLIPaths { $0.antigravity = normalized }
+    }
+
+    private func reconfigureCLIPaths(_ mutate: (inout CLIPaths) -> Void) async {
+        guard !isShuttingDown else { return }
+        let currentPaths = CLIPaths(omp: executablePath, antigravity: antigravityExecutablePath)
 
         let changeID: UUID
         let activeTask: Task<RefreshOutcome, Never>?
         switch refreshState {
         case .running(_, let task):
-            guard normalized != executablePath else { return }
+            var requested = currentPaths
+            mutate(&requested)
+            guard requested != currentPaths else { return }
             changeID = UUID()
             activeTask = task
-            refreshState = .reconfiguring(id: changeID, task: task, requestedPath: normalized)
+            refreshState = .reconfiguring(id: changeID, task: task, requestedPaths: requested)
         case .idle:
-            guard normalized != executablePath else { return }
+            var requested = currentPaths
+            mutate(&requested)
+            guard requested != currentPaths else { return }
             changeID = UUID()
             activeTask = nil
-            refreshState = .reconfiguring(id: changeID, task: nil, requestedPath: normalized)
-        case .reconfiguring(let currentID, let task, _):
-            refreshState = .reconfiguring(id: currentID, task: task, requestedPath: normalized)
+            refreshState = .reconfiguring(id: changeID, task: nil, requestedPaths: requested)
+        case .reconfiguring(let currentID, let task, var requested):
+            mutate(&requested)
+            refreshState = .reconfiguring(id: currentID, task: task, requestedPaths: requested)
             return
         case .stopped:
             return
@@ -229,14 +288,15 @@ final class UsageStore {
         if let activeTask { _ = await activeTask.value }
         guard !isShuttingDown else { return }
 
-        while case .reconfiguring(let currentID, _, let requestedPath) = refreshState, currentID == changeID {
-            executablePath = requestedPath
+        while case .reconfiguring(let currentID, _, let requestedPaths) = refreshState, currentID == changeID {
+            executablePath = requestedPaths.omp
+            antigravityExecutablePath = requestedPaths.antigravity
             await persistSettings()
             guard !isShuttingDown,
-                  case .reconfiguring(let latestID, _, let latestPath) = refreshState,
+                  case .reconfiguring(let latestID, _, let latestPaths) = refreshState,
                   latestID == changeID
             else { return }
-            guard latestPath == requestedPath else { continue }
+            guard latestPaths == requestedPaths else { continue }
             refreshState = .idle
             await refresh()
             return
@@ -284,24 +344,80 @@ final class UsageStore {
         refreshState = .idle
         presentationDate = Date()
         let now = presentationDate
-        switch outcome {
-        case .success(let snapshot):
-            self.snapshot = snapshot
-            snapshotOrigin = .live
+
+        guard let antigravity = outcome.antigravity else {
+            switch outcome.omp {
+            case .success(let snapshot):
+                self.snapshot = snapshot
+                snapshotOrigin = .live
+                lastError = nil
+                antigravityError = nil
+                if !(await persistence.save(snapshot: snapshot)) {
+                    persistenceWarning = true
+                }
+                await startNewWeeks(in: snapshot, now: now)
+            case .failure(let error):
+                guard error != .cancelled else { return }
+                lastError = error
+            }
+            return
+        }
+
+        if case .failure(.cancelled) = outcome.omp { return }
+        if case .failure(.cancelled) = antigravity { return }
+
+        let nextSnapshot: UsageSnapshot?
+        switch (outcome.omp, antigravity) {
+        case (.success(let ompSnapshot), .success(let agySnapshot)):
+            nextSnapshot = agySnapshot.isEmpty ? ompSnapshot : UsageSnapshot.merging([ompSnapshot, agySnapshot])
             lastError = nil
-            if !(await persistence.save(snapshot: snapshot)) {
+            antigravityError = nil
+        case (.success(let ompSnapshot), .failure(.executableNotFound)):
+            nextSnapshot = ompSnapshot
+            lastError = nil
+            antigravityError = nil
+        case (.success(let ompSnapshot), .failure(let agyError)):
+            let cachedAgy = self.snapshot?.filteringProviders { $0.lowercased() == ProviderRegistry.antigravityID }
+            if let cachedAgy, !cachedAgy.isEmpty {
+                nextSnapshot = UsageSnapshot.merging([ompSnapshot, cachedAgy])
+            } else {
+                nextSnapshot = ompSnapshot
+            }
+            lastError = nil
+            antigravityError = agyError
+        case (.failure(.executableNotFound), .success(let agySnapshot)):
+            nextSnapshot = agySnapshot
+            lastError = nil
+            antigravityError = nil
+        case (.failure(let ompError), .success(let agySnapshot)):
+            let cachedOMP = self.snapshot?.filteringProviders { $0.lowercased() != ProviderRegistry.antigravityID }
+            if let cachedOMP, !cachedOMP.isEmpty {
+                nextSnapshot = agySnapshot.isEmpty ? cachedOMP : UsageSnapshot.merging([cachedOMP, agySnapshot])
+            } else {
+                nextSnapshot = agySnapshot
+            }
+            lastError = ompError
+            antigravityError = nil
+        case (.failure(let ompError), .failure(let agyError)):
+            nextSnapshot = nil
+            lastError = ompError
+            antigravityError = agyError == .executableNotFound ? nil : agyError
+        }
+
+        if let nextSnapshot {
+            self.snapshot = nextSnapshot
+            snapshotOrigin = .live
+            if !(await persistence.save(snapshot: nextSnapshot)) {
                 persistenceWarning = true
             }
-            await startNewWeeks(in: snapshot, now: now)
-        case .failure(let error):
-            guard error != .cancelled else { return }
-            lastError = error
+            await startNewWeeks(in: nextSnapshot, now: now)
         }
     }
 
     private func persistSettings() async {
         let settings = PersistedSettings(
             executablePath: executablePath,
+            antigravityExecutablePath: antigravityExecutablePath,
             hiddenMenuBarProviders: hiddenMenuBarProviders,
             startsIdleWindows: startsIdleWindows
         )
@@ -316,6 +432,7 @@ final class UsageStore {
         guard startsIdleWindows else { return }
         let configuration = CLIConfiguration(executablePath: executablePath)
         for usage in snapshot.providerUsage(now: now) {
+            guard usage.provider.lowercased() != ProviderRegistry.antigravityID else { continue }
             guard let detail = snapshot.providerDetail(of: usage.provider, now: now) else { continue }
             var rolledOver = false
             for account in detail.accounts {

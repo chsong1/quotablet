@@ -600,6 +600,136 @@ final class UsageStoreTests: XCTestCase {
         )
     }
 
+    func testMergesOMPAndAntigravitySnapshotsAndTreatsMissingAntigravityAsOptional() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QuotabletTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ompSnapshot = sampleSnapshot(accountID: "acct-omp")
+        let agySnapshot = antigravitySampleSnapshot(usedFraction: 0.75)
+
+        let combinedStore = UsageStore(
+            persistence: AppPersistence(directoryURL: directory),
+            fetcher: { _ in ompSnapshot },
+            antigravityFetcher: { _ in agySnapshot }
+        )
+        await combinedStore.refresh()
+
+        XCTAssertEqual(combinedStore.snapshot?.providerUsage(now: fetchedAt).map(\.provider), ["anthropic", "antigravity"])
+        XCTAssertNil(combinedStore.lastError)
+        XCTAssertNil(combinedStore.antigravityError)
+        await combinedStore.shutdown()
+
+        let ompOnlyStore = UsageStore(
+            persistence: AppPersistence(directoryURL: directory),
+            fetcher: { _ in ompSnapshot },
+            antigravityFetcher: { _ in throw AntigravityClientError.executableNotFound }
+        )
+        await ompOnlyStore.refresh()
+
+        XCTAssertEqual(ompOnlyStore.snapshot?.providerUsage(now: fetchedAt).map(\.provider), ["anthropic"])
+        XCTAssertNil(ompOnlyStore.lastError)
+        XCTAssertNil(ompOnlyStore.antigravityError)
+        await ompOnlyStore.shutdown()
+    }
+
+    func testAntigravityWorksWithoutOMPAndPartialFailureRetainsCachedReportsOfFailedSource() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QuotabletTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let agySnapshot = antigravitySampleSnapshot(usedFraction: 0.4)
+        let ompSnapshot = sampleSnapshot(accountID: "acct-omp")
+        let agyOnlyStore = UsageStore(
+            persistence: AppPersistence(directoryURL: directory),
+            fetcher: { _ in throw OMPClientError.executableNotFound },
+            antigravityFetcher: { _ in agySnapshot }
+        )
+        await agyOnlyStore.refresh()
+
+        XCTAssertEqual(agyOnlyStore.snapshot?.providerUsage(now: fetchedAt).map(\.provider), ["antigravity"])
+        XCTAssertNil(agyOnlyStore.lastError)
+        XCTAssertNil(agyOnlyStore.antigravityError)
+        await agyOnlyStore.shutdown()
+
+        let agyOutcomes = SequencedAntigravityFetcher([
+            .success(agySnapshot),
+            .failure(.timedOut)
+        ])
+        let partialStore = UsageStore(
+            persistence: AppPersistence(directoryURL: directory),
+            fetcher: { _ in ompSnapshot },
+            antigravityFetcher: { configuration in try await agyOutcomes.fetch(configuration) }
+        )
+        await partialStore.refresh()
+        XCTAssertEqual(partialStore.snapshot?.providerUsage(now: fetchedAt).map(\.provider), ["anthropic", "antigravity"])
+        XCTAssertNil(partialStore.antigravityError)
+
+        await partialStore.refresh()
+        XCTAssertEqual(partialStore.snapshot?.providerUsage(now: fetchedAt).map(\.provider), ["anthropic", "antigravity"])
+        XCTAssertNil(partialStore.lastError)
+        XCTAssertEqual(partialStore.antigravityError, .timedOut)
+        await partialStore.shutdown()
+    }
+
+    func testAntigravityCLIPathPersistsAndDoesNotSendOMPHello() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QuotabletTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let persistence = AppPersistence(directoryURL: directory)
+        let recorder = HelloRecorder()
+        let agyFirst = antigravitySampleSnapshot(usedFraction: 0.5, resetsAt: weekReset(2))
+        let agySecond = antigravitySampleSnapshot(usedFraction: 0, resetsAt: weekReset(9))
+        let agyOutcomes = SequencedAntigravityFetcher([.success(agyFirst), .success(agySecond), .success(agySecond)])
+        let store = UsageStore(
+            persistence: persistence,
+            fetcher: { _ in throw OMPClientError.executableNotFound },
+            antigravityFetcher: { configuration in try await agyOutcomes.fetch(configuration) }
+        )
+        store.helloSender = { provider, _ in await recorder.record(provider) }
+
+        await store.setStartsIdleWindows(true)
+        await store.setAntigravityCLIPath("/custom/agy")
+        await store.refresh()
+
+        let stored = await persistence.load()
+        let helloProviders = await recorder.providers
+        XCTAssertEqual(store.antigravityExecutablePath, "/custom/agy")
+        XCTAssertEqual(stored.settings.antigravityExecutablePath, "/custom/agy")
+        XCTAssertEqual(helloProviders, [])
+        await store.shutdown()
+    }
+
+    private func antigravitySampleSnapshot(usedFraction: Double, resetsAt: Date? = nil) -> UsageSnapshot {
+        let scope = QuotaScope(provider: "antigravity", accountID: nil, organizationID: nil, projectID: nil, tier: nil)
+        let amount = UsageAmount(
+            used: usedFraction * 100,
+            limit: 100,
+            remaining: (1 - usedFraction) * 100,
+            usedFraction: usedFraction,
+            remainingFraction: 1 - usedFraction,
+            unit: .percent
+        )
+        let quota = UsageQuotaDraft(
+            id: "gemini-weekly",
+            label: "Gemini Models 7 Day",
+            scope: scope,
+            window: QuotaWindow(identity: QuotaWindowIdentity(id: "7d"), label: "7 Day", durationMilliseconds: 604_800_000),
+            amount: amount,
+            status: usedFraction >= 1 ? .exhausted : .available,
+            resetsAt: resetsAt
+        )
+        return UsageSnapshot(
+            generatedAt: fetchedAt,
+            receivedAt: fetchedAt.addingTimeInterval(1),
+            reportDrafts: [
+                UsageReportDraft(
+                    provider: "antigravity",
+                    sourceAccount: nil,
+                    privateDisplayLabel: nil,
+                    fetchedAt: fetchedAt,
+                    resetCredits: nil,
+                    quotas: [quota]
+                )
+            ]
+        )
+    }
+
     private var fetchedAt: Date { Date(timeIntervalSince1970: 1_800_000_000) }
 
     private func refreshedStore(_ snapshot: UsageSnapshot, directory: URL) async -> UsageStore {
@@ -756,6 +886,19 @@ private actor ScheduledRefreshCancellationFetcher {
     func callCount() -> Int { calls }
 
     func cancellationCount() -> Int { cancellations }
+}
+
+private actor SequencedAntigravityFetcher {
+    private var outcomes: [Result<UsageSnapshot, AntigravityClientError>]
+
+    init(_ outcomes: [Result<UsageSnapshot, AntigravityClientError>]) {
+        self.outcomes = outcomes
+    }
+
+    func fetch(_ configuration: CLIConfiguration) async throws -> UsageSnapshot {
+        guard !outcomes.isEmpty else { throw AntigravityClientError.invalidResponse }
+        return try outcomes.removeFirst().get()
+    }
 }
 
 private actor HelloRecorder {
