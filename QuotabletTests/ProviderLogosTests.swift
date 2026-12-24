@@ -578,7 +578,66 @@ final class ProviderMenuBarRendererTests: XCTestCase {
         XCTAssertLessThan(allStale.peakAlpha(columns: text), fresh.peakAlpha(columns: text) - 0.2)
     }
 
-    private func usage(_ provider: String, _ used: Double?, isStale: Bool = false, accounts: Int = 1, disconnected: Int = 0) -> ProviderUsage {
+    func testTheCompactStyleDrawsABarThatFillsFromTheBottomBesideAnUntouchedLogo() throws {
+        let logos = try catalog(["anthropic.png": darkLogo])
+        func image(_ used: Double?, style: MenuBarStyle = .compact, disconnected: Int = 0) -> NSImage {
+            ProviderMenuBarRenderer.image(for: [usage("anthropic", used, disconnected: disconnected)], style: style, logos: logos)
+        }
+        // The bar stands 3 pt after the 30 pt logo, 3.5 pt wide and 14 pt high, at two pixels a point.
+        let bar = 69
+
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let half = try render(image(0.5), in: appearance)
+            let full = try render(image(1), in: appearance)
+            let empty = try render(image(0), in: appearance)
+            let unknown = try render(image(nil), in: appearance)
+            let logo = try render(image(0.5, style: .full), in: appearance).pixels(columns: 0..<60)
+
+            XCTAssertEqual(half.pixels(columns: 0..<60), logo, appearance.rawValue)
+            XCTAssertGreaterThan(half.alpha(column: bar, row: 24), half.alpha(column: bar, row: 8) + 0.3, appearance.rawValue)
+            XCTAssertEqual(full.alpha(column: bar, row: 8), half.alpha(column: bar, row: 24), accuracy: 0.02, appearance.rawValue)
+            XCTAssertEqual(empty.alpha(column: bar, row: 24), half.alpha(column: bar, row: 8), accuracy: 0.02, appearance.rawValue)
+            // An unknown share is hollow, so it never reads as an empty or a full bar.
+            XCTAssertEqual(unknown.alpha(column: bar, row: 16), 0, accuracy: 0.02, appearance.rawValue)
+            XCTAssertGreaterThan(unknown.peakAlpha(columns: 66..<73), 0.4, appearance.rawValue)
+        }
+        XCTAssertLessThan(image(0.5).size.width, image(0.5, style: .full).size.width - 15)
+        XCTAssertEqual(image(0.5, disconnected: 1).size.width - image(0.5).size.width, 7)
+    }
+
+    func testTheSummaryStyleDrawsOneFlowerAndTheReadyCountForAllProviders() throws {
+        func image(_ readiness: [AccountReadiness], isStale: Bool = false, disconnected: Int = 0) -> NSImage {
+            let providers = zip(["anthropic", "openai-codex", "cursor"], readiness).map { id, readiness in
+                usage(id, 0.5, isStale: isStale, disconnected: disconnected, readiness: readiness)
+            }
+            return ProviderMenuBarRenderer.image(for: providers, style: .summary, logos: .empty)
+        }
+        let flower = 0..<32
+        let some = image([AccountReadiness(ready: 4, known: 5), AccountReadiness(ready: 1, known: 3)])
+        let same = image([AccountReadiness(ready: 5, known: 8)])
+        let none = image([AccountReadiness(ready: 0, known: 8)])
+
+        XCTAssertEqual(try render(some).pixels(columns: 0..<Int(some.size.width * 2)), try render(same).pixels(columns: 0..<Int(same.size.width * 2)))
+        XCTAssertLessThan(try render(none).peakAlpha(columns: flower), try render(some).peakAlpha(columns: flower) - 0.3)
+        XCTAssertLessThan(try render(image([AccountReadiness(ready: 5, known: 8)], isStale: true)).peakAlpha(columns: flower), try render(same).peakAlpha(columns: flower) - 0.2)
+        XCTAssertEqual(image([AccountReadiness(ready: 5, known: 8)], disconnected: 1).size.width - same.size.width, 7)
+        XCTAssertLessThan(image([.none]).size.width, same.size.width)
+    }
+
+    func testTheSummarysFlowerShowsAnAccountThatIsOutAndOneThatIsReady() {
+        let cases = [(0, 0), (0, 9), (1, 40), (6, 12), (10, 12), (39, 40), (12, 12)]
+
+        XCTAssertEqual(cases.map { ProviderMenuBarRenderer.litPetals(AccountReadiness(ready: $0.0, known: $0.1)) }, [0, 0, 1, 3, 5, 5, 6])
+    }
+
+    private func usage(
+        _ provider: String,
+        _ used: Double?,
+        isStale: Bool = false,
+        accounts: Int = 1,
+        disconnected: Int = 0,
+        readiness: AccountReadiness = .none
+    ) -> ProviderUsage {
         ProviderUsage(
             provider: provider,
             accountCount: accounts,
@@ -587,7 +646,8 @@ final class ProviderMenuBarRendererTests: XCTestCase {
             isStale: isStale,
             attention: ProviderAttention(exhaustedAccounts: 0, nearLimitAccounts: 0),
             disconnectedCount: disconnected,
-            noUsageDataCount: 0
+            noUsageDataCount: 0,
+            readiness: readiness
         )
     }
 

@@ -16,11 +16,11 @@ private enum PageMetrics {
     static let chipDiscOverhang: CGFloat = 3
     static let chipDiscDigits: CGFloat = 7
     // The width of a window's name on a card. The money line and the product usage under the windows line up with its bar.
-    static let windowName: CGFloat = 96
+    static let windowName: CGFloat = 108
 
     // Three accounts leave room for a larger flower. Five accounts with three windows each still need the height for their rows.
     static func flowerDiameter(accountCount: Int) -> CGFloat {
-        accountCount <= FlowerLayout.petalRange.lowerBound ? 214 : 182
+        accountCount <= FlowerLayout.petalRange.lowerBound ? 188 : 172
     }
 }
 
@@ -42,7 +42,7 @@ enum StatusInk {
     static func tint(for status: AccountStatus) -> Color {
         switch status {
         case .exhausted: Color(nsColor: .systemRed)
-        case .nearLimit: Color(nsColor: .systemOrange)
+        case .partlyExhausted, .nearLimit, .runsOutEarly: Color(nsColor: .systemOrange)
         case .ok: Color(nsColor: .systemGreen)
         }
     }
@@ -54,7 +54,7 @@ enum StatusInk {
                 dark: NSColor(srgbRed: 1.0, green: 0.44, blue: 0.40, alpha: 1),
                 light: NSColor(srgbRed: 0.62, green: 0.07, blue: 0.06, alpha: 1)
             )
-        case .nearLimit:
+        case .partlyExhausted, .nearLimit, .runsOutEarly:
             return (dark: .systemOrange, light: NSColor(srgbRed: 0.52, green: 0.24, blue: 0.0, alpha: 1))
         case .ok:
             return (dark: .systemGreen, light: NSColor(srgbRed: 0.04, green: 0.37, blue: 0.13, alpha: 1))
@@ -80,30 +80,56 @@ private extension View {
         return background(shape.fill(isNeutral ? Color.primary.opacity(0.05) : tint.opacity(0.12)))
             .overlay(shape.strokeBorder(isNeutral ? Color.clear : tint.opacity(0.35), lineWidth: 1))
     }
+
+    // An account's row speaks as one element, so the button inside it is an action of that element. Without a name there is nothing to do.
+    @ViewBuilder
+    func speaksAction(_ name: String?, _ perform: @escaping () -> Void) -> some View {
+        if let name {
+            accessibilityAction(named: name, perform)
+        } else {
+            self
+        }
+    }
+}
+
+// What a provider's page can do besides showing its accounts.
+struct ProviderActions {
+    let back: () -> Void
+    // Reveals or hides the account labels for the session. The page is the only place they show.
+    let toggleAccountLabels: () -> Void
+    let signIn: () -> Void
+    let requestReset: (AccountDetail) -> Void
+    // Nil for a provider that OMP keeps no record of.
+    let loadHistory: (() -> Void)?
 }
 
 struct ProviderPage: View {
     let detail: ProviderDetail
-    // The color of the provider's emblem on the front page, which tints this page and every one of its petals and account chips.
-    let color: Color
+    // The shades of the provider's emblem on the front page. The flat one tints this page and every account's chip.
+    let tone: ProviderTone
     let logos: ProviderLogoCatalog
     let now: Date
     // The name of an account, which the identifier toggle turns from "Account 2" into the account's own.
     let accountLabel: (AccountDetail) -> String
     let showsAccountLabels: Bool
-    // The page is the only place account labels show, so it carries the toggle that reveals or hides them for the session.
-    let toggleAccountLabels: () -> Void
+    let history: HistoryState?
+    let actions: ProviderActions
     // Pairs the logo and the tint with the front page's. Nil under Reduce Motion, which cross-fades instead.
     let namespace: Namespace.ID?
-    let back: () -> Void
+
+    @State private var showsTrend = false
+    @State private var trendRange = TrendRange.week
 
     private var provider: String { detail.usage.provider }
     private var layout: FlowerLayout { FlowerLayout.forItemCount(detail.accounts.count) }
+    // One or two accounts have the page to themselves, so each window gets a line of its own and the trend fits under them.
+    private var usesCards: Bool { detail.accounts.count < FlowerLayout.petalRange.lowerBound }
+    private var hasTrend: Bool { actions.loadHistory != nil && !detail.accounts.isEmpty }
 
     var body: some View {
         ZStack {
             Rectangle()
-                .fill(color.opacity(0.10))
+                .fill(tone.solid.opacity(0.10))
                 .paired(PanelHero.tint(provider), in: namespace)
             VStack(spacing: 0) {
                 header
@@ -117,7 +143,7 @@ struct ProviderPage: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Button(action: back) {
+            Button(action: actions.back) {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 13, weight: .bold))
                     .frame(width: 30, height: 30)
@@ -135,22 +161,27 @@ struct ProviderPage: View {
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            Button(action: toggleAccountLabels) {
-                Image(systemName: showsAccountLabels ? "eye.slash" : "eye")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 30, height: 30)
-                    .contentShape(Rectangle())
+            if hasTrend, !usesCards {
+                HeaderButton(
+                    symbol: showsTrend ? "camera.macro" : "chart.xyaxis.line",
+                    label: showsTrend ? "Show current usage" : "Show usage over time"
+                ) { showsTrend.toggle() }
+                .keyboardShortcut("t", modifiers: .command)
+                .accessibilityIdentifier("quotablet.trend-toggle")
             }
-            .buttonStyle(.plain)
+            HeaderButton(
+                symbol: showsAccountLabels ? "eye.slash" : "eye",
+                label: showsAccountLabels ? "Hide account identifiers" : "Show account identifiers",
+                help: showsAccountLabels ? "Hide account names and identifiers for this session." : "Reveal account names and identifiers for this session.",
+                action: actions.toggleAccountLabels
+            )
             .keyboardShortcut("p", modifiers: [.command, .shift])
-            .accessibilityLabel(showsAccountLabels ? "Hide account identifiers" : "Show account identifiers")
-            .help(showsAccountLabels ? "Hide account names and identifiers for this session." : "Reveal account names and identifiers for this session.")
             Text(detail.usage.usedText)
                 .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(PetalLook.inkOnColor)
                 .padding(.horizontal, 11)
                 .frame(height: 28)
-                .background(Capsule().fill(color))
+                .background(Capsule().fill(tone.solid))
                 .accessibilityLabel(detail.usage.spokenSummary)
         }
         .padding(.leading, PageMetrics.inset - 6)
@@ -160,28 +191,47 @@ struct ProviderPage: View {
 
     @ViewBuilder
     private var content: some View {
-        switch layout {
-        case .flower:
+        if usesCards {
+            cards
+        } else if showsTrend, hasTrend {
+            ScrollView {
+                trend
+                    .padding(.horizontal, PageMetrics.inset)
+                    .padding(.vertical, 8)
+            }
+        } else {
             VStack(spacing: 6) {
-                let diameter = PageMetrics.flowerDiameter(accountCount: detail.accounts.count)
-                AccountFlower(accounts: detail.accounts, color: color, diameter: diameter)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: diameter)
-                    .overlay(alignment: .bottomLeading) {
-                        if detail.hasStaleAccount { StaleKey() }
-                    }
+                if layout == .flower { flower }
                 compactRows
             }
             .padding(.horizontal, PageMetrics.inset)
             .padding(.bottom, 8)
-        case .list:
-            if detail.accounts.count < FlowerLayout.petalRange.lowerBound {
-                roomyCards
-            } else {
-                compactRows
-                    .padding(.horizontal, PageMetrics.inset)
-                    .padding(.bottom, 8)
+        }
+    }
+
+    // A petal for each account, with its used share and number on it, around how many of them are ready.
+    private var flower: some View {
+        let diameter = PageMetrics.flowerDiameter(accountCount: detail.accounts.count)
+        return PetalFlower(petals: detail.accounts.map(Petal.init), tone: tone, diameter: diameter, showsFigures: true) {
+            let readiness = detail.usage.readiness
+            if readiness.known > 0 {
+                VStack(spacing: -1) {
+                    Text("\(readiness.ready)/\(readiness.known)")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                    Text("ready")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
             }
+        }
+        .accessibilityHidden(true)
+        .accessibilityIdentifier("quotablet.account-flower")
+        // The first petal's badge stands on its tip, just under the header.
+        .padding(.top, 4)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .bottomLeading) {
+            if detail.hasStaleAccount { StaleKey() }
         }
     }
 
@@ -215,12 +265,13 @@ struct ProviderPage: View {
                     ForEach(detail.accountsByUrgency, id: \.number) { account in
                         AccountRow(
                             account: account,
-                            color: color,
+                            color: tone.solid,
                             columns: detail.windowColumns,
                             label: accountLabel(account),
                             showsLabel: showsAccountLabels,
                             company: badgeCompany(of: account),
-                            now: now
+                            now: now,
+                            requestReset: { actions.requestReset(account) }
                         )
                     }
                     problemRows
@@ -229,55 +280,63 @@ struct ProviderPage: View {
         }
     }
 
-    // One or two accounts have the page to themselves, so each window gets a line of its own.
-    private var roomyCards: some View {
+    private var cards: some View {
         ScrollView {
             VStack(spacing: 10) {
                 ForEach(detail.accountsByUrgency, id: \.number) { account in
                     AccountCard(
                         account: account,
-                        color: color,
+                        color: tone.solid,
                         label: accountLabel(account),
                         company: badgeCompany(of: account),
-                        now: now
+                        now: now,
+                        requestReset: { actions.requestReset(account) }
                     )
                 }
                 problemRows
+                if hasTrend {
+                    trend.padding(.top, 8)
+                }
             }
             .padding(.horizontal, PageMetrics.inset)
             .padding(.vertical, 8)
         }
     }
 
+    private var trend: some View {
+        TrendSection(
+            lines: TrendLine.lines(for: detail, in: history?.history, range: trendRange, now: now, name: accountLabel),
+            state: history,
+            range: $trendRange,
+            tone: tone,
+            load: actions.loadHistory ?? {}
+        )
+    }
+
     // An account OMP lists without a report has no petal and no figure, so its row follows the accounts.
     private var problemRows: some View {
         ForEach(detail.problems, id: \.number) { problem in
-            ProblemRow(detail: problem, label: problem.label(revealing: showsAccountLabels), now: now)
+            ProblemRow(detail: problem, label: problem.label(revealing: showsAccountLabels), now: now, signIn: actions.signIn)
         }
     }
 }
 
-// Every petal takes the provider's color, so the petals stand apart by their numbers and the rows find them by number.
-private struct AccountFlower: View {
-    let accounts: [AccountDetail]
-    let color: Color
-    let diameter: CGFloat
+private struct HeaderButton: View {
+    let symbol: String
+    let label: String
+    var help: String?
+    let action: () -> Void
 
     var body: some View {
-        let flower = FlowerGeometry(petalCount: accounts.count, diameter: diameter)
-        ZStack {
-            ForEach(accounts.indices, id: \.self) { index in
-                PetalView(
-                    geometry: flower.petals[index],
-                    petal: Petal(accounts[index]),
-                    color: color,
-                    label: .number(petalCount: accounts.count)
-                )
-            }
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 28, height: 30)
+                .contentShape(Rectangle())
         }
-        .frame(width: diameter, height: diameter)
-        .accessibilityHidden(true)
-        .accessibilityIdentifier("quotablet.account-flower")
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(help ?? label)
     }
 }
 
@@ -285,9 +344,9 @@ private struct StaleKey: View {
     var body: some View {
         HStack(spacing: 5) {
             Capsule()
-                .fill(Color.primary.opacity(0.55))
-                .mask { StripeBands(direction: .vertical) }
-                .frame(width: 16, height: 6)
+                .fill(Color.primary.opacity(0.7))
+                .mask { Hatching().stroke(lineWidth: PetalLook.stripeThickness) }
+                .frame(width: 16, height: 8)
             Text("Stale data")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -370,7 +429,7 @@ private struct ChipFill: View {
                 Circle().fill(color)
                     .saturation(PetalLook.staleSaturation)
                     .opacity(PetalLook.staleOpacity)
-                    .mask { StripeBands() }
+                    .mask { Hatching().stroke(lineWidth: PetalLook.stripeThickness) }
             }
         } else {
             Circle().fill(color)
@@ -379,12 +438,14 @@ private struct ChipFill: View {
 }
 
 private struct StatusGlyph: View {
-    let urgency: QuotaUrgency
+    let status: AccountStatus
 
     var body: some View {
-        Image(systemName: urgency.symbol)
-            .font(.system(size: 11, weight: .bold))
-            .foregroundStyle(StatusInk.color(for: AccountStatus(topUrgency: urgency)))
+        if status != .ok {
+            Image(systemName: status.symbol)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(StatusInk.color(for: status))
+        }
     }
 }
 
@@ -408,6 +469,47 @@ private struct ResetCreditsCapsule: View {
     }
 }
 
+// The window that will leave the account waiting longest, such as "7d runs out in 1d 6h, 3d 4h early".
+private struct ShortageText: View {
+    let account: AccountDetail
+    let now: Date
+    var size: CGFloat = 10
+
+    var body: some View {
+        if let text = account.shortageText(now: now) {
+            Text(text)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(StatusInk.color(for: .runsOutEarly))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+                .help("An estimate from the average rate since the window began.")
+        }
+    }
+}
+
+// An account's reset credits, with a way to use one while the account is out.
+private struct ResetControls: View {
+    let account: AccountDetail
+    let now: Date
+    let requestReset: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if account.canUseReset {
+                Button("Use a reset…", action: requestReset)
+                    .buttonStyle(QuietCapsuleStyle(height: 17, fontSize: 10))
+                    .help(account.resetCreditsPhrase(now: now) ?? "")
+                    .accessibilityIdentifier("quotablet.use-reset.\(account.number)")
+            }
+            if let credits = account.resetCredits {
+                ResetCreditsCapsule(count: credits.available)
+                    .help(account.resetCreditsPhrase(now: now) ?? "")
+            }
+        }
+    }
+}
+
 // An exclamation mark in place of a number, because the account has no petal and no figure.
 private struct ProblemChip: View {
     var body: some View {
@@ -424,26 +526,32 @@ private struct ProblemRow: View {
     let detail: ProblemDetail
     let label: String
     let now: Date
+    let signIn: () -> Void
+
+    private var isDisconnected: Bool { detail.problem.kind == .disconnected }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
             ProblemChip()
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let cause {
-                    Text(cause)
+                ForEach(lines, id: \.self) { line in
+                    Text(line)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                 }
-                Text(detail.hint)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            if isDisconnected {
+                Button("Sign in…", action: signIn)
+                    .buttonStyle(QuietCapsuleStyle(height: 24, fontSize: 11.5))
+                    .help("Opens the sign-in in a terminal window.")
+                    .accessibilityIdentifier("quotablet.sign-in.\(detail.number)")
+            }
         }
         .padding(.horizontal, PageMetrics.rowPadding)
         .padding(.vertical, 7)
@@ -451,13 +559,14 @@ private struct ProblemRow: View {
         .statusCard(.ok, radius: 8)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(detail.accessibilityLabel(label: label, now: now))
+        .speaksAction(isDisconnected ? "Sign in" : nil, signIn)
         .accessibilityIdentifier("quotablet.problem-row.\(detail.number)")
     }
 
-    // The reason and the time, such as "Refresh token not found or invalid · since 3h 12m ago". Nil when OMP gives neither.
-    private var cause: String? {
-        let parts = [detail.problem.reason, detail.sinceText(now: now)].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    // The reason and the time, such as "Refresh token not found or invalid" and "since 3h 12m ago", else what to do.
+    private var lines: [String] {
+        let known = [detail.problem.reason, detail.sinceText(now: now)].compactMap { $0 }
+        return known.isEmpty ? [detail.hint] : known
     }
 }
 
@@ -489,15 +598,23 @@ private struct AccountRow: View {
     // Nil for the plain number. The page passes a company only while identifiers are revealed.
     let company: AccountCompany?
     let now: Date
+    let requestReset: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if showsLabel {
-                Text(label)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            if showsLabel || account.shortage != nil || account.resetCredits != nil {
+                HStack(spacing: 6) {
+                    Text(label)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    ShortageText(account: account, now: now)
+                    if account.resetCredits != nil {
+                        ResetControls(account: account, now: now, requestReset: requestReset)
+                    }
+                }
             }
             HStack(spacing: PageMetrics.rowSpacing) {
                 head
@@ -522,6 +639,7 @@ private struct AccountRow: View {
         .statusCard(account.status, radius: 8)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(account.accessibilityLabel(accountLabel: label, now: now, company: company))
+        .speaksAction(account.canUseReset ? "Use a saved reset" : nil, requestReset)
         .accessibilityIdentifier("quotablet.account-row.\(account.number)")
     }
 
@@ -529,13 +647,7 @@ private struct AccountRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 AccountChip(number: account.number, company: company, color: color, isStale: account.isStale)
-                if let urgency = account.urgency {
-                    StatusGlyph(urgency: urgency)
-                }
-            }
-            if let credits = account.resetCredits {
-                ResetCreditsCapsule(count: credits.available)
-                    .help(account.resetCreditsPhrase(now: now) ?? "")
+                StatusGlyph(status: account.status)
             }
             if account.isStale {
                 StaleMark()
@@ -552,24 +664,24 @@ private struct WindowCell: View {
     var body: some View {
         let status = AccountStatus(topUrgency: window.urgency)
         let ink = StatusInk.color(for: status)
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 switch window.reading(now: now) {
                 case .used(let percent, let resetsIn):
                     Text(percent)
-                        .font(.system(size: 11, weight: status == .ok ? .semibold : .bold, design: .rounded))
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(status == .ok ? Color.primary : ink)
                     Spacer(minLength: 0)
                     if let resetsIn {
-                        CountdownTag(text: resetsIn, ink: status == .ok ? Color.secondary : ink)
+                        CountdownTag(text: resetsIn, ink: .secondary)
                     }
                 case .exhausted(let resetsIn):
                     CountdownTag(text: resetsIn, ink: ink, size: 11.5)
                     Spacer(minLength: 0)
                 }
             }
-            ThinBar(used: window.usedFraction, color: ink, height: 4, isStale: isStale)
+            ThinBar(used: window.usedFraction, color: ink, height: 4, isStale: isStale, elapsedShare: window.shownElapsedShare)
         }
         .frame(maxWidth: .infinity)
     }
@@ -582,6 +694,7 @@ private struct AccountCard: View {
     // Nil for the plain number. The page passes a company only while identifiers are revealed.
     let company: AccountCompany?
     let now: Date
+    let requestReset: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -591,18 +704,14 @@ private struct AccountCard: View {
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let urgency = account.urgency {
-                    StatusGlyph(urgency: urgency)
-                }
-                if let credits = account.resetCredits {
-                    ResetCreditsCapsule(count: credits.available)
-                        .help(account.resetCreditsPhrase(now: now) ?? "")
-                }
+                StatusGlyph(status: account.status)
                 Spacer(minLength: 8)
+                ResetControls(account: account, now: now, requestReset: requestReset)
                 if account.isStale {
                     StaleMark()
                 }
             }
+            ShortageText(account: account, now: now, size: 11)
             VStack(spacing: 9) {
                 ForEach(Array(account.windows.enumerated()), id: \.offset) { _, window in
                     VStack(alignment: .leading, spacing: 3) {
@@ -621,6 +730,7 @@ private struct AccountCard: View {
         .statusCard(account.status, radius: 10)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(account.accessibilityLabel(accountLabel: label, now: now, company: company))
+        .speaksAction(account.canUseReset ? "Use a saved reset" : nil, requestReset)
         .accessibilityIdentifier("quotablet.account-row.\(account.number)")
     }
 }
@@ -639,7 +749,7 @@ private struct WindowLine: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(width: PageMetrics.windowName, alignment: .leading)
-            ThinBar(used: window.usedFraction, color: ink, height: 5, isStale: isStale)
+            ThinBar(used: window.usedFraction, color: ink, height: 5, isStale: isStale, elapsedShare: window.shownElapsedShare)
             switch window.reading(now: now) {
             case .used(let percent, let resetsIn):
                 Text(percent)
@@ -650,7 +760,7 @@ private struct WindowLine: View {
                 ZStack(alignment: .trailing) {
                     Color.clear
                     if let resetsIn {
-                        CountdownTag(text: resetsIn, ink: status == .ok ? Color.secondary : ink, size: 11)
+                        CountdownTag(text: resetsIn, ink: .secondary, size: 11)
                     }
                 }
                 .frame(width: 70, height: 14)
@@ -660,6 +770,11 @@ private struct WindowLine: View {
             }
         }
     }
+}
+
+private extension WindowEntry {
+    // An exhausted window has nothing left to pace, so its bar has no tick.
+    var shownElapsedShare: Double? { urgency == .exhausted ? nil : pace?.elapsedShare }
 }
 
 // What a quota in dollars has used, under its own line. The percent above it is the same quota's share, and the two are never added.

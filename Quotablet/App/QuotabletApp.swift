@@ -8,6 +8,7 @@ final class QuotabletAppDelegate: NSObject, NSApplicationDelegate {
     private var shutdownComplete = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        store.alertDelivery = NotificationCenterDelivery()
         Task { await store.start() }
     }
 

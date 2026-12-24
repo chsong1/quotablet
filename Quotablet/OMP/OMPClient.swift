@@ -80,48 +80,46 @@ enum OMPClientError: Error, Equatable, LocalizedError, Sendable {
 }
 
 struct OMPClient: Sendable {
-    private static let timeout: TimeInterval = 30
-    private static let maximumOutputBytes = 16 * 1024 * 1024
+    static let timeout: TimeInterval = 30
+    static let maximumOutputBytes = 16 * 1024 * 1024
 
     func fetch(configuration: CLIConfiguration) async throws -> UsageSnapshot {
-        let executable = try resolveExecutable(configuration: configuration)
-        let environment = configuration.processEnvironment(for: executable)
-        let invocation = CLIProcessInvocation(
-            queueLabel: "com.quotablet.omp-process",
-            executableURL: executable,
-            workingDirectory: configuration.homeDirectory,
-            environment: environment,
-            arguments: ["usage", "--json"],
-            maximumOutputBytes: Self.maximumOutputBytes,
-            timeout: Self.timeout
-        )
-        let data = try await Self.run(invocation)
+        let data = try await run(["usage", "--json"], configuration: configuration)
         return try Self.decode(data, receivedAt: Date())
     }
 
     // Sends the shortest possible request through OMP so a provider starts the window it has not begun. The provider's own account
     // selection decides which account answers, so the caller names the provider, not the account.
     func sayHello(provider: String, configuration: CLIConfiguration) async throws {
-        let executable = try resolveExecutable(configuration: configuration)
-        let environment = configuration.processEnvironment(for: executable)
-        let invocation = CLIProcessInvocation(
-            queueLabel: "com.quotablet.omp-process",
-            executableURL: executable,
-            workingDirectory: configuration.homeDirectory,
-            environment: environment,
-            arguments: ["-p", "hi", "--provider", provider, "--no-session"],
-            maximumOutputBytes: 256 * 1024,
-            timeout: 60
-        )
-        _ = try await Self.run(invocation)
+        _ = try await run(["-p", "hi", "--provider", provider, "--no-session"], configuration: configuration, maximumOutputBytes: 256 * 1024, timeout: 60)
     }
 
-    private static func run(_ invocation: CLIProcessInvocation) async throws -> Data {
+    // Runs OMP with these arguments and returns what it prints.
+    func run(
+        _ arguments: [String],
+        configuration: CLIConfiguration,
+        maximumOutputBytes: Int = OMPClient.maximumOutputBytes,
+        timeout: TimeInterval = OMPClient.timeout
+    ) async throws -> Data {
         do {
-            return try await invocation.run()
+            return try await runProcess(arguments, configuration: configuration, maximumOutputBytes: maximumOutputBytes, timeout: timeout)
         } catch let error as CLIProcessError {
             throw OMPClientError(processError: error)
         }
+    }
+
+    // The same, for a caller that reads what OMP wrote when it failed.
+    func runProcess(_ arguments: [String], configuration: CLIConfiguration, maximumOutputBytes: Int, timeout: TimeInterval) async throws -> Data {
+        let executable = try executableURL(configuration: configuration)
+        return try await CLIProcessInvocation(
+            queueLabel: "com.quotablet.omp-process",
+            executableURL: executable,
+            workingDirectory: configuration.homeDirectory,
+            environment: configuration.processEnvironment(for: executable),
+            arguments: arguments,
+            maximumOutputBytes: maximumOutputBytes,
+            timeout: timeout
+        ).run()
     }
 
     static func decode(_ data: Data, receivedAt: Date = Date()) throws -> UsageSnapshot {
@@ -263,7 +261,7 @@ struct OMPClient: Sendable {
         return uniqueValues.count == 1 ? uniqueValues.first : nil
     }
 
-    private func resolveExecutable(configuration: CLIConfiguration) throws -> URL {
+    func executableURL(configuration: CLIConfiguration) throws -> URL {
         if let configuredPath = configuration.executablePath {
             let expandedPath = CLIConfiguration.expandingHome(in: configuredPath, home: configuration.homeDirectory)
             guard FileManager.default.isExecutableFile(atPath: expandedPath) else {
@@ -287,7 +285,7 @@ struct OMPClient: Sendable {
     }
 }
 
-private extension OMPClientError {
+extension OMPClientError {
     init(processError: CLIProcessError) {
         switch processError {
         case .launchFailed: self = .launchFailed
@@ -325,7 +323,7 @@ private struct OMPWireEnvelope: Decodable {
 }
 
 // Decodes to nil in place of throwing, so one unreadable element does not fail the array that holds it.
-private struct Readable<Value: Decodable>: Decodable {
+struct Readable<Value: Decodable>: Decodable {
     let value: Value?
 
     init(from decoder: Decoder) {
@@ -430,7 +428,7 @@ private struct OMPWireResetCredit: Decodable {
     let expiresAt: OMPWireInstant?
 }
 
-private struct OMPWireDate: Decodable {
+struct OMPWireDate: Decodable {
     let date: Date
 
     init(from decoder: Decoder) throws {
@@ -444,7 +442,7 @@ private struct OMPWireDate: Decodable {
 }
 
 // A reset credit's time, which OMP writes as an ISO 8601 string unlike the snapshot's epoch milliseconds. A number is read as milliseconds too.
-private struct OMPWireInstant: Decodable {
+struct OMPWireInstant: Decodable {
     let date: Date
 
     init(from decoder: Decoder) throws {

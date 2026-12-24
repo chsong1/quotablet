@@ -15,196 +15,11 @@ enum FlowerLayout: Equatable {
     }
 }
 
-// What one petal draws. The petals follow their accounts' order, so a petal's position is its account's number.
-struct Petal: Equatable, Sendable {
-    // Nil when nothing is measured. The petal then has a dashed outline and no fill.
-    let usedFraction: Double?
-    let isStale: Bool
-    // The account's number, which a petal on the provider's page carries.
-    let text: String
-    let urgency: QuotaUrgency?
-
-    init(_ account: AccountDetail) {
-        usedFraction = account.capacityFraction
-        isStale = account.isStale
-        text = String(account.number)
-        urgency = account.urgency
-    }
-
-    private init(usedFraction: Double?, isStale: Bool, text: String, urgency: QuotaUrgency?) {
-        self.usedFraction = usedFraction
-        self.isStale = isStale
-        self.text = text
-        self.urgency = urgency
-    }
-
-    // The petals of a provider's emblem: one for each account. A provider that OMP names only through problem accounts has no report,
-    // so its emblem is one unmeasured ring.
-    static func emblem(of detail: ProviderDetail) -> [Petal] {
-        guard !detail.accounts.isEmpty else { return [Petal(usedFraction: nil, isStale: false, text: "", urgency: nil)] }
-        return detail.accounts.map(Petal.init)
-    }
-}
-
 extension ProviderUsage {
     // The pill's text: the used share, a dash for a provider with no report, or "Unknown" for one whose reports hold no figure.
     var usedText: String {
         if usedFraction != nil { return "\(UsageFormatting.usedPercent(usedFraction)) used" }
         return accountCount == 0 ? "—" : "Unknown"
-    }
-}
-
-// One petal of a flower in a y-down plane such as a SwiftUI canvas. Index 0 is centered at 12 o'clock and the indexes run clockwise on screen.
-// A petal is pointed at both ends and widest a little past its middle. A flower of one petal is a band around the hole, set near the rim
-// so a lone account does not outweigh a flower of several.
-struct PetalGeometry: Equatable, Sendable {
-    private static let innerRadiusRatio: CGFloat = 0.28
-    private static let ringInnerRadiusRatio: CGFloat = 0.6
-    // The widest a petal grows on each side of its axis, as a share of its length. Without the cap two or three petals would swell into disks.
-    private static let halfWidthRatio: CGFloat = 0.42
-    // Under one, the sides swell outward, so a petal reads as full rather than as a thin leaf.
-    private static let bulge: CGFloat = 0.75
-    // Over one, the widest point moves out past the middle.
-    private static let flare: CGFloat = 1.25
-    private static let gapDegrees: CGFloat = 6
-    private static let outlineSteps = 72
-    private static let integrationSteps = 128
-    private static let bisectionSteps = 48
-
-    let petalCount: Int
-    let index: Int
-    let outerRadius: CGFloat
-
-    init(petalCount: Int, index: Int, outerRadius: CGFloat) {
-        precondition(petalCount >= 1, "A flower has at least one petal.")
-        precondition((0..<petalCount).contains(index), "A petal index must name one of the flower's petals.")
-        self.petalCount = petalCount
-        self.index = index
-        self.outerRadius = outerRadius
-    }
-
-    // Petals start at the edge of the hole that holds the logo. A ring starts farther out, past a gap of the provider's glow.
-    var innerRadius: CGFloat { outerRadius * (isRing ? Self.ringInnerRadiusRatio : Self.innerRadiusRatio) }
-
-    // The hole in the middle of a flower, which holds the provider's logo whatever the petal count.
-    static func holeRadius(outerRadius: CGFloat) -> CGFloat {
-        outerRadius * innerRadiusRatio
-    }
-
-    var isRing: Bool { petalCount == 1 }
-
-    var axisAngle: CGFloat {
-        -.pi / 2 + 2 * .pi * CGFloat(index) / CGFloat(petalCount)
-    }
-
-    // Half the angle a petal may take, which leaves half the gap on each side.
-    private var maxHalfSpan: CGFloat {
-        .pi / CGFloat(petalCount) - Self.gapDegrees * .pi / 360
-    }
-
-    // How far the petal reaches on each side of its axis at `rho` from the center, as an angle. Pi all round for a ring, and zero outside the petal.
-    func halfAngle(atRadius rho: CGFloat) -> CGFloat {
-        guard rho > innerRadius, rho < outerRadius else { return 0 }
-        if isRing { return .pi }
-        let length = outerRadius - innerRadius
-        let along = (rho - innerRadius) / length
-        let halfWidth = Self.halfWidthRatio * length * pow(sin(.pi * pow(along, Self.flare)), Self.bulge)
-        return min(asin(min(halfWidth / rho, 1)), maxHalfSpan)
-    }
-
-    func path(in center: CGPoint) -> CGPath {
-        let path = CGMutablePath()
-        if isRing {
-            // The two circles run in opposite directions, so the hole stays empty under the nonzero rule.
-            path.addArc(center: center, radius: outerRadius, startAngle: 0, endAngle: 2 * .pi, clockwise: false)
-            path.closeSubpath()
-            path.move(to: CGPoint(x: center.x + innerRadius, y: center.y))
-            path.addArc(center: center, radius: innerRadius, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
-            path.closeSubpath()
-            return path
-        }
-        func point(_ radius: CGFloat, _ angle: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
-        }
-        let radii = (0...Self.outlineSteps).map { innerRadius + (outerRadius - innerRadius) * CGFloat($0) / CGFloat(Self.outlineSteps) }
-        // Out along the clockwise side to the tip, then back along the other side. Both sides meet the axis at the base and at the tip.
-        let out = radii.map { point($0, axisAngle + halfAngle(atRadius: $0)) }
-        let back = radii.reversed().dropFirst().dropLast().map { point($0, axisAngle - halfAngle(atRadius: $0)) }
-        path.addLines(between: out + back)
-        path.closeSubpath()
-        return path
-    }
-
-    func axisPoint(atRadius radius: CGFloat, in center: CGPoint) -> CGPoint {
-        CGPoint(x: center.x + radius * cos(axisAngle), y: center.y + radius * sin(axisAngle))
-    }
-
-    // Where a tip badge sits: on the petal's tip, or at the top of a ring.
-    func tipCenter(in center: CGPoint) -> CGPoint {
-        axisPoint(atRadius: outerRadius, in: center)
-    }
-
-    // Integrates the petal's angular width over the rings inside `radius`. The outline has no simple area once a disk cuts through it,
-    // so this stays numeric.
-    func area(withinRadius radius: CGFloat) -> CGFloat {
-        let limit = min(radius, outerRadius)
-        guard limit > innerRadius else { return 0 }
-        let ringWidth = (limit - innerRadius) / CGFloat(Self.integrationSteps)
-        var area: CGFloat = 0
-        for ring in 0..<Self.integrationSteps {
-            let rho = innerRadius + (CGFloat(ring) + 0.5) * ringWidth
-            area += 2 * halfAngle(atRadius: rho) * rho * ringWidth
-        }
-        return area
-    }
-
-    // Petals change width along their length, so a radius that is linear in the fraction would misstate the share. This is the radius
-    // whose disk covers that fraction of the petal's area.
-    func fillRadius(forUsedFraction fraction: Double) -> CGFloat {
-        guard fraction > 0 else { return innerRadius }
-        guard fraction < 1 else { return outerRadius }
-        let target = CGFloat(fraction) * area(withinRadius: outerRadius)
-        var low = innerRadius
-        var high = outerRadius
-        for _ in 0..<Self.bisectionSteps {
-            let middle = (low + high) / 2
-            if area(withinRadius: middle) < target {
-                low = middle
-            } else {
-                high = middle
-            }
-        }
-        return (low + high) / 2
-    }
-}
-
-// All the petals of one flower, built once so a view outlines each petal a single time.
-struct FlowerGeometry {
-    let diameter: CGFloat
-    let petals: [PetalGeometry]
-
-    init(petalCount: Int, diameter: CGFloat) {
-        self.diameter = diameter
-        petals = (0..<petalCount).map { PetalGeometry(petalCount: petalCount, index: $0, outerRadius: diameter / 2) }
-    }
-
-    var center: CGPoint { CGPoint(x: diameter / 2, y: diameter / 2) }
-}
-
-enum QuotaPalette {
-    // Emblems next to each other contrast, so the order is part of the design. No color here is a red, orange, yellow, or green.
-    // Those belong to the status badges, so a petal never reads as a status.
-    private static let colors: [Color] = [.blue, .brown, .indigo, .teal, .gray, .cyan, slate, .purple]
-
-    // The system colors have no muted blue, and the palette needs a cool color that stays quiet beside cyan.
-    private static let slate = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.45, green: 0.55, blue: 0.75, alpha: 1)
-            : NSColor(srgbRed: 0.34, green: 0.43, blue: 0.62, alpha: 1)
-    })
-
-    static func color(at index: Int) -> Color {
-        colors[(index % colors.count + colors.count) % colors.count]
     }
 }
 
@@ -243,70 +58,17 @@ extension View {
     }
 }
 
-extension QuotaUrgency {
-    // Two shapes, so a badge or a glyph never rests on its color alone.
-    var symbol: String {
-        switch self {
-        case .exhausted: "xmark.octagon.fill"
-        case .nearLimit: "exclamationmark.triangle.fill"
-        }
-    }
-
-    // A tip badge is too small for the outlined symbols, so it takes a bare glyph.
-    var tipSymbol: String {
-        switch self {
-        case .exhausted: "xmark"
-        case .nearLimit: "exclamationmark"
-        }
-    }
-
-    var badgeFill: Color {
-        switch self {
-        case .exhausted: Color(red: 0.80, green: 0.13, blue: 0.12)
-        case .nearLimit: Color(nsColor: .systemOrange)
-        }
-    }
-
-    var badgeInk: Color {
-        switch self {
-        case .exhausted: .white
-        case .nearLimit: PetalLook.inkOnColor
-        }
-    }
-}
-
-enum PetalLook {
-    static let trackOpacity = 0.16
-    static let trackStrokeOpacity = 0.45
-    // The fill fades toward the tip, so a petal reads as lit from the middle of the flower.
-    static let tipOpacity = 0.72
-    static let staleOpacity = 0.55
-    static let staleSaturation = 0.4
-    static let outlineWidth: CGFloat = 1.5
-    static let stripeThickness: CGFloat = 1.5
-    static let fullFillOverhang: CGFloat = 2
-    static let liftScale: CGFloat = 1.035
-    static let liftBrightness = 0.08
-    // Over a petal's color the ink is near black, which stays legible on every palette color in both appearances.
-    static let inkOnColor = Color.black.opacity(0.88)
-}
-
 private enum EmblemMetrics {
     static let maxDiameter: CGFloat = 180
     static let inset: CGFloat = 18
-    static let spacing: CGFloat = 14
-    static let captionGap: CGFloat = 4
-    static let captionHeight: CGFloat = 22
+    static let spacing: CGFloat = 12
+    static let captionGap: CGFloat = 3
+    static let captionHeight: CGFloat = 34
     // A tip badge is centered on its petal's tip, so half of it stands past the emblem.
-    static let tipRoom: CGFloat = 9
-    // How far the glow behind the logo reaches, in radii of the hole.
-    static let haloReach: CGFloat = 2.6
+    static let tipRoom: CGFloat = 8
     // The emblem that opens grows past the panel while it fades, and the others shrink away.
     static let openedScale: CGFloat = 2.6
     static let othersScale: CGFloat = 0.9
-    // The petals unfold from this scale when the panel opens, one after another.
-    static let bloomStart: CGFloat = 0.35
-    static let bloomStagger = 0.045
 }
 
 // How many emblems a row of the front page holds. Nil when there are too many providers for emblems to stay legible, so the front page lists them.
@@ -318,18 +80,6 @@ enum EmblemGrid {
         case 5...9: 3
         default: nil
         }
-    }
-}
-
-// How large an account's number is and how far from the center it sits. Fewer petals are wider, so they take larger digits.
-struct PetalLabelStyle: Equatable, Sendable {
-    let size: CGFloat
-    // Of the flower's outer radius. A petal is widest a little past its middle, which is where the digits sit.
-    let radiusFraction: CGFloat
-
-    // An account's number, one digit or two.
-    static func number(petalCount: Int) -> PetalLabelStyle {
-        PetalLabelStyle(size: petalCount <= 5 ? 24 : 19, radiusFraction: 0.68)
     }
 }
 
@@ -367,217 +117,64 @@ struct ProviderMark: View {
 
 struct StatusBadge: View {
     let badge: AttentionBadge
-    let showsCount: Bool
 
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: badge.urgency.symbol)
+            Image(systemName: badge.status.symbol)
                 .font(.system(size: 10, weight: .bold))
-            if showsCount {
-                Text("\(badge.count)")
-                    .font(.system(size: 12, weight: .heavy, design: .rounded))
-                    .monospacedDigit()
-            }
+            Text("\(badge.count)")
+                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                .monospacedDigit()
         }
-        .foregroundStyle(badge.urgency.badgeInk)
-        .padding(.horizontal, showsCount ? 7 : 0)
+        .foregroundStyle(badge.status.badgeInk)
+        .padding(.horizontal, 7)
         .frame(minWidth: 20, minHeight: 20)
-        .background(Capsule().fill(badge.urgency.badgeFill))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.25))
-        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+        .background(Capsule().fill(badge.status.badgeFill))
     }
 }
 
-// Counts the accounts that need the user to sign in again. A neutral dark capsule with a red symbol, so it never reads as a quota status.
+// Marks accounts that need the user to sign in again, with their count when there are several. A person and not a status shape, so it never reads as
+// a quota status.
 struct SignInBadge: View {
     let count: Int
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             Image(systemName: "person.crop.circle.badge.exclamationmark")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.32))
-            Text("\(count)")
-                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(Color.white)
+                .font(.system(size: 11.5, weight: .semibold))
+            if count > 1 {
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+            }
         }
-        .padding(.horizontal, 7)
-        .frame(minWidth: 20, minHeight: 20)
-        .background(Capsule().fill(Color(white: 0.13)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.25))
-        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+        .foregroundStyle(StatusInk.color(for: .exhausted))
+        .fixedSize()
         .accessibilityIdentifier("quotablet.sign-in-badge")
     }
 }
 
-// Marks the tip of a petal whose account needs attention: a small disc in the status color with its own glyph, so it never rests on color alone.
-struct TipBadge: View {
-    let urgency: QuotaUrgency
-
-    var body: some View {
-        Image(systemName: urgency.tipSymbol)
-            .font(.system(size: 8, weight: .black))
-            .foregroundStyle(urgency.badgeInk)
-            .frame(width: 16, height: 16)
-            .background(Circle().fill(urgency.badgeFill))
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.25))
-            .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-            .accessibilityHidden(true)
-    }
-}
-
-// One petal: a pale track with a fine outline, the area-correct fill shading outward from the center, stale stripes, and a tip badge when
-// its account needs attention. With a label, the account's number turns dark exactly at the fill's edge, so a number the edge cuts through
-// stays legible on both sides.
-struct PetalView: View {
-    let geometry: PetalGeometry
-    let petal: Petal
-    let color: Color
-    // Nil on the front page, where the petals are too small for digits.
-    var label: PetalLabelStyle?
-
-    var body: some View {
-        let middle = CGPoint(x: geometry.outerRadius, y: geometry.outerRadius)
-        let reach = fillReach
-        ZStack {
-            marks(reach: reach)
-            if let label {
-                text(label, reach: reach, middle: middle)
-            }
-            if let urgency = petal.urgency {
-                TipBadge(urgency: urgency)
-                    .position(geometry.tipCenter(in: middle))
-            }
-        }
-        .animation(.easeOut(duration: 0.35), value: petal.usedFraction)
-    }
-
-    // Staleness is the report's age, not its amount, so an unknown petal dims too.
-    private var dim: Double {
-        petal.isStale ? PetalLook.staleOpacity : 1
-    }
-
-    // The radius of the disk that holds the used share. Nil when nothing is used or nothing is measured.
-    // A disk exactly as wide as the petal would leave a thin seam where both antialiased edges meet, so a full petal overhangs.
-    private var fillReach: CGFloat? {
-        guard let fraction = petal.usedFraction, fraction > 0 else { return nil }
-        return fraction >= 1 ? geometry.outerRadius + PetalLook.fullFillOverhang : geometry.fillRadius(forUsedFraction: fraction)
-    }
-
-    // Full color at the base, fading toward the tip. The shape fills the whole flower's frame, so the gradient centers on the flower.
-    private var shading: RadialGradient {
-        RadialGradient(
-            colors: [color, color.opacity(PetalLook.tipOpacity)],
-            center: .center,
-            startRadius: geometry.innerRadius,
-            endRadius: geometry.outerRadius
-        )
-    }
-
-    @ViewBuilder
-    private func marks(reach: CGFloat?) -> some View {
-        let shape = PetalShape(geometry: geometry)
-        if petal.usedFraction == nil {
-            shape.stroke(color, style: StrokeStyle(lineWidth: PetalLook.outlineWidth, dash: [3, 3])).opacity(dim)
-        } else {
-            shape.fill(color.opacity(PetalLook.trackOpacity))
-            shape.stroke(color.opacity(PetalLook.trackStrokeOpacity), lineWidth: 1)
-            if let reach {
-                filled(shape, reach: reach)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func filled(_ shape: PetalShape, reach: CGFloat) -> some View {
-        if petal.isStale {
-            shape.fill(color)
-                .saturation(PetalLook.staleSaturation)
-                .opacity(PetalLook.staleOpacity)
-                .mask { StripeBands() }
-                .clipShape(FillDisk(radius: reach))
-        } else {
-            shape.fill(shading)
-                .clipShape(FillDisk(radius: reach))
-        }
-    }
-
-    // Over the fill the text is dark, and over the empty track it is the primary color. A stale fill is dim and striped,
-    // so its figure keeps the primary color throughout. An outline leaves the text on the panel, so it takes the outline's color.
-    private func text(_ label: PetalLabelStyle, reach: CGFloat?, middle: CGPoint) -> some View {
-        let point = geometry.axisPoint(atRadius: geometry.outerRadius * label.radiusFraction, in: middle)
-        let digits = Text(petal.text)
-            .font(.system(size: label.size, weight: .heavy, design: .rounded))
-            .monospacedDigit()
-        return ZStack {
-            digits
-                .foregroundStyle(petal.usedFraction == nil ? color.opacity(dim) : Color.primary)
-                .position(point)
-            if let reach, !petal.isStale {
-                digits
-                    .foregroundStyle(PetalLook.inkOnColor)
-                    .position(point)
-                    .mask { FillDisk(radius: reach) }
-            }
-        }
-    }
-}
-
-private struct PetalShape: Shape {
-    let geometry: PetalGeometry
-
-    func path(in rect: CGRect) -> Path {
-        Path(geometry.path(in: CGPoint(x: rect.midX, y: rect.midY)))
-    }
-}
-
-// Clips a petal to the disk that holds its used share. Animating the radius grows the fill without
-// solving for the radius again on every frame.
-private struct FillDisk: Shape {
-    var radius: CGFloat
-
-    var animatableData: CGFloat {
-        get { radius }
-        set { radius = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        Path(ellipseIn: CGRect(x: rect.midX - radius, y: rect.midY - radius, width: 2 * radius, height: 2 * radius))
-    }
-}
-
-// The stale stripes. Horizontal bands run left to right and stack downward, as on a petal. Vertical bands stand side by side, as on a thin bar.
-struct StripeBands: Shape {
-    var direction: Axis = .horizontal
-
+// The stale stripes of a bar, which is too thin for the petals' diagonal lines.
+private struct StripeBands: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let step = 2 * PetalLook.stripeThickness
-        switch direction {
-        case .horizontal:
-            var top = rect.minY
-            while top < rect.maxY {
-                path.addRect(CGRect(x: rect.minX, y: top, width: rect.width, height: PetalLook.stripeThickness))
-                top += step
-            }
-        case .vertical:
-            var left = rect.minX
-            while left < rect.maxX {
-                path.addRect(CGRect(x: left, y: rect.minY, width: PetalLook.stripeThickness, height: rect.height))
-                left += step
-            }
+        var left = rect.minX
+        while left < rect.maxX {
+            path.addRect(CGRect(x: left, y: rect.minY, width: PetalLook.stripeThickness, height: rect.height))
+            left += 2 * PetalLook.stripeThickness
         }
         return path
     }
 }
 
-// A thin bar filled to a used share. Stripes mark the fill of a stale account, as they mark its petal.
+// A thin bar filled to a used share. Stripes mark the fill of a stale account, as they mark its petal. A tick stands where even use would be by now,
+// so a fill that passes it is ahead of the clock.
 struct ThinBar: View {
     let used: Double?
     let color: Color
     var height: CGFloat = 4
     var isStale = false
+    var elapsedShare: Double?
 
     var body: some View {
         GeometryReader { proxy in
@@ -588,12 +185,20 @@ struct ThinBar: View {
                     if isStale {
                         Capsule().fill(color)
                             .opacity(0.78)
-                            .mask { StripeBands(direction: .vertical) }
+                            .mask { StripeBands() }
                             .frame(width: width)
                     } else {
                         Capsule().fill(color)
                             .frame(width: width)
                     }
+                }
+            }
+            .overlay(alignment: .leading) {
+                if let elapsedShare {
+                    Capsule()
+                        .fill(Color.primary)
+                        .frame(width: 1.75, height: height + 5)
+                        .offset(x: min(max(proxy.size.width * elapsedShare - 0.875, 0), proxy.size.width - 1.75))
                 }
             }
         }
@@ -602,11 +207,12 @@ struct ThinBar: View {
     }
 }
 
-// The front page: one emblem for each provider, in rows of `columns` with the last row centered. Click an emblem to open its provider's page.
+// The front page's flowers: one emblem for each provider, in rows of `columns` with the last row centered. Click an emblem to open its provider's page.
 struct ProviderEmblems: View {
     let details: [ProviderDetail]
     let columns: Int
     let logos: ProviderLogoCatalog
+    let now: Date
     let route: PanelRoute
     // Pairs the logos and the tint with the provider page's. Nil under Reduce Motion, which cross-fades instead.
     let namespace: Namespace.ID?
@@ -628,11 +234,13 @@ struct ProviderEmblems: View {
     var body: some View {
         GeometryReader { proxy in
             let diameter = Self.diameter(in: proxy.size, columns: columns, rows: rows.count)
+            let width = (proxy.size.width - 2 * EmblemMetrics.inset - CGFloat(columns - 1) * EmblemMetrics.spacing) / CGFloat(columns)
             VStack(spacing: EmblemMetrics.spacing) {
                 ForEach(rows, id: \.lowerBound) { row in
                     HStack(spacing: EmblemMetrics.spacing) {
                         ForEach(row, id: \.self) { index in
-                            cell(at: index, diameter: diameter)
+                            cell(of: details[index], diameter: diameter)
+                                .frame(width: width)
                         }
                     }
                 }
@@ -653,7 +261,7 @@ struct ProviderEmblems: View {
     // As large as a cell allows, up to `maxDiameter`. A cell also holds the tip badges' overhang and the caption.
     private static func diameter(in size: CGSize, columns: Int, rows: Int) -> CGFloat {
         let across = (size.width - 2 * EmblemMetrics.inset - CGFloat(columns - 1) * EmblemMetrics.spacing) / CGFloat(columns)
-        let down = (size.height - 2 * EmblemMetrics.inset - CGFloat(rows - 1) * EmblemMetrics.spacing) / CGFloat(rows)
+        let down = (size.height - CGFloat(rows - 1) * EmblemMetrics.spacing) / CGFloat(rows)
             - EmblemMetrics.captionGap - EmblemMetrics.captionHeight
         return max(0, min(EmblemMetrics.maxDiameter, across - 2 * EmblemMetrics.tipRoom, down - 2 * EmblemMetrics.tipRoom))
     }
@@ -674,8 +282,7 @@ struct ProviderEmblems: View {
         return provider == openProvider ? EmblemMetrics.openedScale : EmblemMetrics.othersScale
     }
 
-    private func cell(at index: Int, diameter: CGFloat) -> some View {
-        let detail = details[index]
+    private func cell(of detail: ProviderDetail, diameter: CGFloat) -> some View {
         let provider = detail.usage.provider
         let isLifted = hovered == provider && openProvider == nil
         return Button {
@@ -683,9 +290,7 @@ struct ProviderEmblems: View {
         } label: {
             VStack(spacing: EmblemMetrics.captionGap) {
                 ProviderEmblem(
-                    provider: provider,
-                    petals: Petal.emblem(of: detail),
-                    color: QuotaPalette.color(at: index),
+                    detail: detail,
                     logos: logos,
                     diameter: diameter,
                     hasBloomed: hasBloomed || reduceMotion,
@@ -694,8 +299,8 @@ struct ProviderEmblems: View {
                 )
                 .brightness(isLifted ? PetalLook.liftBrightness : 0)
                 .padding(EmblemMetrics.tipRoom)
-                EmblemCaption(detail: detail)
-                    .frame(height: EmblemMetrics.captionHeight)
+                EmblemCaption(detail: detail, now: now)
+                    .frame(height: EmblemMetrics.captionHeight, alignment: .top)
             }
             .contentShape(Rectangle())
         }
@@ -712,18 +317,16 @@ struct ProviderEmblems: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(detail.emblemAccessibilityLabel)
+        .accessibilityLabel(detail.emblemAccessibilityLabel(now: now))
         .accessibilityHint("Shows accounts")
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("quotablet.emblem.\(provider)")
     }
 }
 
-// One provider: a petal for each account around the provider's logo, over a soft glow of the provider's color.
+// One provider: its accounts as a flower, or as a wreath when there is one, around the provider's logo.
 private struct ProviderEmblem: View {
-    let provider: String
-    let petals: [Petal]
-    let color: Color
+    let detail: ProviderDetail
     let logos: ProviderLogoCatalog
     let diameter: CGFloat
     let hasBloomed: Bool
@@ -732,31 +335,28 @@ private struct ProviderEmblem: View {
     let namespace: Namespace.ID?
 
     var body: some View {
-        let flower = FlowerGeometry(petalCount: petals.count, diameter: diameter)
-        let hole = PetalGeometry.holeRadius(outerRadius: diameter / 2)
-        let glow = hole * EmblemMetrics.haloReach
-        ZStack {
-            Circle()
-                .fill(RadialGradient(colors: [color.opacity(0.32), color.opacity(0)], center: .center, startRadius: 0, endRadius: glow))
-                .frame(width: 2 * glow, height: 2 * glow)
-            ForEach(petals.indices, id: \.self) { index in
-                PetalView(geometry: flower.petals[index], petal: petals[index], color: color)
-                    .scaleEffect(hasBloomed ? 1 : EmblemMetrics.bloomStart)
-                    .opacity(hasBloomed ? 1 : 0)
-                    .animation(.spring(duration: 0.55, bounce: 0.3).delay(Double(index) * EmblemMetrics.bloomStagger), value: hasBloomed)
-            }
-            Circle()
-                .fill(.background)
-                .overlay(Circle().strokeBorder(color.opacity(0.6), lineWidth: 1.25))
-                .frame(width: 2 * hole - 4, height: 2 * hole - 4)
-            ProviderMark(provider: provider, logos: logos, height: hole * 0.9, maxWidth: hole * 1.4)
-                .overlay {
-                    if pairsWithPage {
-                        Color.clear.paired(PanelHero.logo(provider), in: namespace)
-                    }
+        let provider = detail.usage.provider
+        let tone = ProviderTone.tone(for: provider)
+        let petals = Petal.emblem(of: detail)
+        PetalFlower(petals: petals, tone: tone, diameter: diameter, hasBloomed: hasBloomed) {
+            ZStack {
+                // A flower's logo needs a disc to stand on. A wreath leaves it the room.
+                if petals.count > 1 {
+                    let disc = FlowerGeometry(petalCount: petals.count, diameter: diameter).innerRadius * 2 - 4
+                    Circle()
+                        .fill(.background)
+                        .overlay(Circle().strokeBorder(tone.mid.opacity(0.5), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.18), radius: 2.5, y: 1)
+                        .frame(width: disc, height: disc)
                 }
+                ProviderMark(provider: provider, logos: logos, height: diameter * (petals.count > 1 ? 0.13 : 0.22), maxWidth: diameter * (petals.count > 1 ? 0.19 : 0.30))
+                    .overlay {
+                        if pairsWithPage {
+                            Color.clear.paired(PanelHero.logo(provider), in: namespace)
+                        }
+                    }
+            }
         }
-        .frame(width: diameter, height: diameter)
         .overlay {
             if pairsWithPage {
                 Color.clear.paired(PanelHero.tint(provider), in: namespace)
@@ -765,21 +365,38 @@ private struct ProviderEmblem: View {
     }
 }
 
-// The provider's name and its busiest account's used share, with a count of the accounts that need sign-in.
+// The provider's name and combined figure, which is the figure the menu bar shows, over the most urgent thing to know about its accounts.
 private struct EmblemCaption: View {
     let detail: ProviderDetail
+    let now: Date
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text(ProviderRegistry.displayName(for: detail.usage.provider))
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .lineLimit(1)
-            Text(UsageFormatting.usedPercent(detail.peakFraction))
-                .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
-                .foregroundStyle(.secondary)
+        VStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Text(ProviderRegistry.displayName(for: detail.usage.provider))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                Text(UsageFormatting.usedPercent(detail.usage.usedFraction))
+                    .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                if detail.usage.problemCount > 0 {
+                    SignInBadge(count: detail.usage.problemCount)
+                }
+            }
+            if let outlook = ProviderOutlook(detail, now: now) {
+                HStack(spacing: 3) {
+                    if outlook.status != .ok {
+                        Image(systemName: outlook.status.symbol)
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    Text(outlook.text(now: now))
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .foregroundStyle(outlook.status == .ok ? Color.secondary : StatusInk.color(for: outlook.status))
                 .fixedSize()
-            if detail.usage.problemCount > 0 {
-                SignInBadge(count: detail.usage.problemCount)
             }
         }
     }
@@ -797,14 +414,14 @@ struct ProviderList: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 8) {
-                ForEach(providers.indices, id: \.self) { index in
+                ForEach(providers, id: \.provider) { usage in
                     ProviderRow(
-                        usage: providers[index],
-                        color: QuotaPalette.color(at: index),
+                        usage: usage,
+                        color: ProviderTone.tone(for: usage.provider).solid,
                         logos: logos,
                         isOpen: isOpen,
                         namespace: namespace,
-                        open: { open(providers[index].provider) }
+                        open: { open(usage.provider) }
                     )
                 }
             }
@@ -849,7 +466,7 @@ private struct ProviderRow: View {
                     }
                     Spacer(minLength: 8)
                     if let badge = usage.attention.badge {
-                        StatusBadge(badge: badge, showsCount: true)
+                        StatusBadge(badge: badge)
                     }
                     if usage.problemCount > 0 {
                         SignInBadge(count: usage.problemCount)
