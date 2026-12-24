@@ -32,24 +32,13 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(try [2, 3, 8, 9].map(layout(accountCount:)), [.list, .flower, .flower, .list])
     }
 
-    func testEmblemsFollowTheMenuBarOrderWithOnePetalPerAccountAndShowTheBusiestAccount() {
+    func testEmblemsFollowTheMenuBarOrderWithOnePetalPerAccountAndLeaveUnmeasuredOnesEmpty() throws {
         let details = RealisticFixture.snapshot().providerDetails(now: RealisticFixture.fetchedAt)
+        let unmeasured = try XCTUnwrap(RealisticFixture.snapshot(unmeasuredClaudeAccounts: 2).providerDetails(now: RealisticFixture.fetchedAt).first)
 
         XCTAssertEqual(details.map(\.usage.provider), providers().map(\.provider))
         XCTAssertEqual(details.map { Petal.emblem(of: $0).count }, [5, 3, 1, 1])
-        XCTAssertEqual(details.map { $0.peakFraction.map { ($0 * 100).rounded() } }, [100, 97, 1, 100])
-    }
-
-    func testAnEmblemsPeakSkipsUnmeasuredAccountsAndIsUnknownWhenNoneIsMeasured() throws {
-        func claude(unmeasured: Int) throws -> ProviderDetail {
-            try XCTUnwrap(RealisticFixture.snapshot(unmeasuredClaudeAccounts: unmeasured).providerDetails(now: RealisticFixture.fetchedAt).first)
-        }
-
-        XCTAssertEqual(try XCTUnwrap(try claude(unmeasured: 1).peakFraction), 0.9, accuracy: 1e-9)
-        let unmeasured = try claude(unmeasured: 5)
-        XCTAssertEqual(percents(Petal.emblem(of: unmeasured)), [nil, nil, nil, nil, nil])
-        XCTAssertNil(unmeasured.peakFraction)
-        XCTAssertEqual(UsageFormatting.usedPercent(unmeasured.peakFraction), "–")
+        XCTAssertEqual(percents(Petal.emblem(of: unmeasured)), [nil, nil, 80, 70, 55])
     }
 
     func testPetalsTurnStaleWhenTheirAccountReachesTheStaleBoundary() throws {
@@ -62,23 +51,26 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(try stale(afterSeconds: 900), [true, true, true, true, true])
     }
 
-    func testAnEmblemSpeaksItsSummaryThenItsBusiestAccountWhenSeveralAccountsShareTheFigure() {
-        XCTAssertEqual(RealisticFixture.snapshot().providerDetails(now: RealisticFixture.fetchedAt).map(\.emblemAccessibilityLabel), [
-            "Claude 79% used across 5 accounts, 5 exhausted, busiest account 100% used",
-            "Codex 94% used across 3 accounts, busiest account 97% used",
+    func testAnEmblemSpeaksItsSummaryThenTheLineUnderItsName() {
+        let labels = RealisticFixture.snapshot().providerDetails(now: RealisticFixture.fetchedAt)
+            .map { $0.emblemAccessibilityLabel(now: RealisticFixture.fetchedAt) }
+
+        XCTAssertEqual(labels, [
+            "Claude 79% used across 5 accounts, 5 exhausted",
+            "Codex 94% used across 3 accounts",
             "Grok 1% used, 1 account",
             "Cursor 100% used, 1 account, 1 exhausted"
         ])
     }
 
-    func testAnAccountPetalCarriesItsNumberItsCapacityFillAndItsOwnUrgency() throws {
+    func testAnAccountPetalCarriesItsNumberItsCapacityFillAndItsOwnStatus() throws {
         let detail = try XCTUnwrap(RealisticFixture.snapshot().providerDetail(of: "anthropic", now: RealisticFixture.fetchedAt))
 
         let petals = detail.accounts.map(Petal.init)
 
         XCTAssertEqual(petals.map(\.text), ["1", "2", "3", "4", "5"])
         XCTAssertEqual(percents(petals), [100, 90, 80, 70, 55])
-        XCTAssertEqual(petals.map(\.urgency), [QuotaUrgency?](repeating: .exhausted, count: 5))
+        XCTAssertEqual(petals.map(\.status), [AccountStatus](repeating: .exhausted, count: 5))
     }
 
     func testAListRowAndAPetalSayHowManyAccountsEachFigureCovers() {
@@ -110,15 +102,15 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(providers(unmeasuredClaudeAccounts: 5).first?.petalAccessibilityLabel, "Claude usage unknown across 5 accounts")
     }
 
-    func testAPetalSpeaksBothAttentionCountsWhenSomeAccountsRanOutAndSomeAreClose() {
-        func label(exhausted: Int, nearLimit: Int) -> String {
+    func testAPetalSpeaksEveryAttentionCount() {
+        func label(exhausted: Int, nearLimit: Int, partly: Int = 0, early: Int = 0) -> String {
             ProviderUsage(
                 provider: "anthropic",
                 accountCount: 5,
                 measured: [],
                 usedFraction: 0.68,
                 isStale: false,
-                attention: ProviderAttention(exhaustedAccounts: exhausted, nearLimitAccounts: nearLimit),
+                attention: ProviderAttention(exhaustedAccounts: exhausted, nearLimitAccounts: nearLimit, partlyExhaustedAccounts: partly, earlyAccounts: early),
                 disconnectedCount: 0,
                 noUsageDataCount: 0
             ).petalAccessibilityLabel
@@ -126,6 +118,10 @@ final class ProviderFlowerTests: XCTestCase {
 
         XCTAssertEqual(label(exhausted: 0, nearLimit: 1), "Claude 68% used across 5 accounts, 1 near limit")
         XCTAssertEqual(label(exhausted: 1, nearLimit: 2), "Claude 68% used across 5 accounts, 1 exhausted, 2 near limit")
+        XCTAssertEqual(
+            label(exhausted: 1, nearLimit: 1, partly: 1, early: 2),
+            "Claude 68% used across 5 accounts, 1 exhausted, 1 partly exhausted, 1 near limit, 2 running out early"
+        )
         XCTAssertEqual(label(exhausted: 0, nearLimit: 0), "Claude 68% used across 5 accounts")
     }
 
@@ -136,7 +132,7 @@ final class ProviderFlowerTests: XCTestCase {
         )
     }
 
-    func testAProviderWithOnlyProblemAccountsGetsOneUnmeasuredRingAndASignInCount() throws {
+    func testAProviderWithOnlyProblemAccountsGetsOneUnmeasuredWreathAndASignInCount() throws {
         let snapshot = UsageSnapshot(
             generatedAt: RealisticFixture.fetchedAt,
             reportDrafts: [],
@@ -148,10 +144,10 @@ final class ProviderFlowerTests: XCTestCase {
 
         XCTAssertEqual(petals.count, 1)
         XCTAssertNil(petals[0].usedFraction)
-        XCTAssertNil(petals[0].urgency)
+        XCTAssertEqual(petals[0].status, .ok)
         XCTAssertEqual(detail.usage.problemCount, 5)
         XCTAssertEqual(detail.usage.usedText, "—")
-        XCTAssertEqual(detail.emblemAccessibilityLabel, "Claude, 5 accounts need sign-in")
+        XCTAssertEqual(detail.emblemAccessibilityLabel(now: RealisticFixture.fetchedAt), "Claude, 5 accounts need sign-in")
     }
 
     func testAProviderCountsEachOfItsAccountsThatNeedSignIn() {
@@ -227,13 +223,6 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(LogoFit.size(aspectRatio: 4, height: 18, maxWidth: 36), CGSize(width: 36, height: 9))
     }
 
-    func testAccountDigitsNeverGrowAsPetalsMultiply() {
-        let numbers = FlowerLayout.petalRange.map { PetalLabelStyle.number(petalCount: $0).size }
-        for (wider, narrower) in zip(numbers, numbers.dropFirst()) {
-            XCTAssertGreaterThanOrEqual(wider, narrower)
-        }
-    }
-
     private func providers(
         unmeasuredClaudeAccounts: Int = 0,
         afterSeconds: TimeInterval = 0,
@@ -248,48 +237,74 @@ final class ProviderFlowerTests: XCTestCase {
     }
 }
 
-final class QuotaPaletteTests: XCTestCase {
-    func testThePaletteHoldsEightDistinctColorsAndWrapsPastThem() {
-        XCTAssertEqual(Set((0..<8).map(QuotaPalette.color(at:))).count, 8)
-        XCTAssertEqual(QuotaPalette.color(at: 8), QuotaPalette.color(at: 0))
-        XCTAssertEqual(QuotaPalette.color(at: -1), QuotaPalette.color(at: 7))
+final class ProviderToneTests: XCTestCase {
+    private var tones: [(name: String, tone: ProviderTone)] {
+        ProviderTone.known.sorted { $0.key < $1.key }.map { ($0.key, $0.value) } + ProviderTone.others.enumerated().map { ("other \($0.offset)", $0.element) }
+    }
+
+    func testAProviderKeepsItsToneWhateverElseIsOnScreen() {
+        let known = ["anthropic", "openai-codex", "xai-oauth", "cursor", "google-ai-ultra", "antigravity"]
+
+        XCTAssertEqual(Set(ProviderTone.known.keys), Set(known))
+        for (index, id) in known.enumerated() {
+            XCTAssertEqual(ProviderTone.tone(for: id), ProviderTone.known[id])
+            XCTAssertEqual(ProviderTone.tone(for: id.uppercased()), ProviderTone.known[id])
+            for other in known.dropFirst(index + 1) {
+                XCTAssertNotEqual(ProviderTone.tone(for: id), ProviderTone.tone(for: other), "\(id) and \(other)")
+            }
+        }
+    }
+
+    func testAnUnknownProviderAlwaysLandsOnTheSameSpareTone() {
+        // Fixed by the id alone, so a launch or another provider cannot move it.
+        XCTAssertEqual(["mistral", "copilot", "kimi-code"].map { id in ProviderTone.others.firstIndex(of: ProviderTone.tone(for: id)) }, [2, 0, 2])
     }
 
     @MainActor
-    func testNoPaletteColorIsAVividRedOrangeYellowOrGreen() throws {
-        // Status badges and inks use these hues. A muted color such as gray or brown has a hue on paper and means no status.
+    func testNoToneIsAVividRedOrangeYellowOrGreen() throws {
+        // Status badges and inks use these hues. A muted color such as sand has a hue on paper and means no status.
         func readsAsStatus(_ color: ColorProbe.RGB) -> Bool {
             guard let hue = color.hue else { return false }
             return color.saturation >= 0.5 && (hue >= 345 || hue < 170)
         }
 
-        for name in [NSAppearance.Name.aqua, .darkAqua] {
-            for index in 0..<8 {
-                let color = try ColorProbe.resolve(NSColor(QuotaPalette.color(at: index)), in: name)
-                XCTAssertFalse(readsAsStatus(color), "palette color \(index) in \(name.rawValue), hue \(color.hue ?? -1), saturation \(color.saturation)")
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            for (name, tone) in tones {
+                for shade in [tone.deep, tone.mid, tone.light, tone.solid] {
+                    let color = try ColorProbe.resolve(NSColor(shade), in: appearance)
+                    XCTAssertFalse(readsAsStatus(color), "\(name) in \(appearance.rawValue), hue \(color.hue ?? -1), saturation \(color.saturation)")
+                }
             }
             // The check flags the colors the palette used to hold, so it cannot pass for want of a working hue test.
             for old in [Color.orange, .green, .pink, .yellow] {
-                XCTAssertTrue(readsAsStatus(try ColorProbe.resolve(NSColor(old), in: name)), "\(old) in \(name.rawValue)")
+                XCTAssertTrue(readsAsStatus(try ColorProbe.resolve(NSColor(old), in: appearance)), "\(old) in \(appearance.rawValue)")
             }
         }
     }
 
-    // Three to one is the limit WCAG sets for large text, which a petal's digits are.
+    // Three to one is the limit WCAG sets for large text, which a chip's digits and a petal's figure are.
     @MainActor
-    func testThePetalInkReadsAtThreeToOneOnEveryPaletteColorInBothAppearances() throws {
-        let ink = try XCTUnwrap(NSColor(PetalLook.inkOnColor).usingColorSpace(.sRGB))
-        let alpha = Double(ink.alphaComponent)
+    func testInksReadAtThreeToOneOnEveryToneInBothAppearances() throws {
+        func over(_ ink: Color, _ fill: ColorProbe.RGB) throws -> ColorProbe.RGB {
+            let ink = try XCTUnwrap(NSColor(ink).usingColorSpace(.sRGB))
+            let alpha = Double(ink.alphaComponent)
+            return ColorProbe.RGB(
+                red: Double(ink.redComponent) * alpha + fill.red * (1 - alpha),
+                green: Double(ink.greenComponent) * alpha + fill.green * (1 - alpha),
+                blue: Double(ink.blueComponent) * alpha + fill.blue * (1 - alpha)
+            )
+        }
 
-        for name in [NSAppearance.Name.aqua, .darkAqua] {
-            for index in 0..<8 {
-                let fill = try ColorProbe.resolve(NSColor(QuotaPalette.color(at: index)), in: name)
-                let over = ColorProbe.RGB(
-                    red: Double(ink.redComponent) * alpha + fill.red * (1 - alpha),
-                    green: Double(ink.greenComponent) * alpha + fill.green * (1 - alpha),
-                    blue: Double(ink.blueComponent) * alpha + fill.blue * (1 - alpha)
-                )
-                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(over, fill), 3, "palette color \(index) in \(name.rawValue)")
+        for (scheme, appearance) in [(ColorScheme.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
+            for (name, tone) in tones {
+                let solid = try ColorProbe.resolve(NSColor(tone.solid), in: appearance)
+                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(try over(PetalLook.inkOnColor, solid), solid), 3, "chip of \(name) in \(appearance.rawValue)")
+                // The figure sits past the petal's middle, so it lies over the last two shades and never over the deep base alone.
+                for shade in PetalLook.shades(of: tone, scheme: scheme, carriesFigure: true).suffix(scheme == .dark ? 1 : 2) {
+                    let fill = try ColorProbe.resolve(NSColor(shade), in: appearance)
+                    let figure = try over(PetalLook.figureInk(scheme), fill)
+                    XCTAssertGreaterThanOrEqual(ColorProbe.contrast(figure, fill), 3, "petal of \(name) in \(appearance.rawValue)")
+                }
             }
         }
     }
@@ -302,96 +317,100 @@ final class EmblemGridTests: XCTestCase {
 }
 
 final class FlowerGeometryTests: XCTestCase {
-    func testEveryPetalOfEveryFlowerSizeHoldsItsOwnAxisAndNoOtherPetalDoes() {
-        for count in 1...8 {
-            let flower = FlowerGeometry(petalCount: count, diameter: 300)
+    func testEveryPetalHoldsItsOwnAxisAndNoOtherPetalDoes() {
+        let flowers = (2...12).map { FlowerGeometry(petalCount: $0, diameter: 300) } + [.wreath(diameter: 300)]
+        for flower in flowers {
             let paths = flower.petals.map { $0.path(in: flower.center) }
 
             for petal in flower.petals {
-                let onAxis = petal.axisPoint(atRadius: 100, in: flower.center)
-                XCTAssertEqual(paths.indices.filter { paths[$0].contains(onAxis) }, [petal.index], "\(count) petals")
+                let onAxis = petal.axisPoint(at: 0.5, in: flower.center)
+                XCTAssertEqual(paths.indices.filter { paths[$0].contains(onAxis) }, [petal.index], "\(flower.petals.count) petals")
             }
         }
+    }
+
+    func testAWreathFillsATenthOfTheQuotaPerPetalClockwise() {
+        func fill(_ fraction: Double) -> [Double] {
+            FlowerGeometry.wreathFill(forUsedFraction: fraction).map { ($0 * 100).rounded() / 100 }
+        }
+
+        XCTAssertEqual(fill(0), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(fill(0.02), [0.2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(fill(0.26), [1, 1, 0.6, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(fill(1), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+        XCTAssertEqual(fill(1.4), fill(1))
+    }
+
+    func testAWreathStartsAtTwelveOClockLikeADial() throws {
+        let wreath = FlowerGeometry.wreath(diameter: 200)
+
+        XCTAssertEqual(wreath.petals.count, 10)
+        XCTAssertEqual(try XCTUnwrap(wreath.petals.first).angle, .pi / 10, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(wreath.petals.last).angle, 2 * .pi - .pi / 10, accuracy: 1e-9)
     }
 }
 
 final class PetalGeometryTests: XCTestCase {
-    func testFillRadiusSpansTheInnerToTheOuterEdgeAndGrowsWithTheFraction() {
-        for count in [1, 2, 3, 8] {
+    func testAPetalRunsFromTheMiddlesEdgeToTheRimAndIsTheSameOnBothSidesOfItsAxis() {
+        for count in [2, 3, 5, 8, 12] {
             let petal = PetalGeometry(petalCount: count, index: 0, outerRadius: 75)
-            // Petals start at the logo's hole, and a ring farther out, near the rim.
-            let inner: CGFloat = count == 1 ? 45 : 21
+            let path = petal.path(in: center)
+            let steps = stride(from: 0.02, through: 0.98, by: 0.04)
 
-            XCTAssertEqual(petal.innerRadius, inner, accuracy: 1e-9)
-            XCTAssertEqual(petal.fillRadius(forUsedFraction: 0), inner, accuracy: 1e-9)
-            XCTAssertEqual(petal.fillRadius(forUsedFraction: 1), 75)
-            XCTAssertEqual(petal.fillRadius(forUsedFraction: -0.5), inner, accuracy: 1e-9)
-            XCTAssertEqual(petal.fillRadius(forUsedFraction: 2), 75)
-            let radii = (0...10).map { petal.fillRadius(forUsedFraction: Double($0) / 10) }
-            for (lower, upper) in zip(radii, radii.dropFirst()) {
-                XCTAssertLessThan(lower, upper, "\(count) petals")
+            XCTAssertEqual(petal.innerRadius, 21, accuracy: 1e-9)
+            XCTAssertEqual(distance(petal.axisPoint(at: 0, in: center)), 21, accuracy: 1e-9)
+            XCTAssertEqual(distance(petal.axisPoint(at: 1, in: center)), 75, accuracy: 1e-9)
+            XCTAssertTrue(steps.allSatisfy { path.contains(petal.axisPoint(at: $0, in: center)) }, "\(count) petals")
+            XCTAssertFalse(path.contains(petal.axisPoint(at: -0.03, in: center)))
+            XCTAssertFalse(path.contains(petal.axisPoint(at: 1.03, in: center)))
+            for along in steps {
+                for across in stride(from: CGFloat(1), through: 45, by: 4) {
+                    let left = point(on: petal, along: along, across: -across)
+                    let right = point(on: petal, along: along, across: across)
+                    XCTAssertEqual(path.contains(left), path.contains(right), "\(count) petals at \(along), \(across)")
+                }
             }
         }
     }
 
-    func testFillRadiusCoversTheFractionOfThePetalAreaNotOfItsLength() {
-        for count in [1, 3, 8] {
-            let petal = PetalGeometry(petalCount: count, index: 0, outerRadius: 75)
-            let fractions = [0.25, 0.5, 0.75]
-            let radii = fractions.map { petal.fillRadius(forUsedFraction: $0) }
-
-            let sample = sampledArea(of: petal, insideDisks: radii)
-
-            for (fraction, covered) in zip(fractions, sample.inside) {
-                XCTAssertEqual(covered / sample.total, fraction, accuracy: 0.01, "\(count) petals at \(fraction)")
+    func testTheUsedShareIsExactlyThatShareOfThePetalsArea() {
+        let petals = [3, 5, 8].map { PetalGeometry(petalCount: $0, index: 1, outerRadius: 75) }
+            + [PetalGeometry(petalCount: 10, index: 4, outerRadius: 75, proportions: .wreath)]
+        for petal in petals {
+            let whole = sampledArea(of: petal.path(in: center))
+            for share in [0.1, 0.25, 0.5, 0.75] {
+                let used = sampledArea(of: petal.path(in: center, scale: PetalGeometry.scale(forShare: share)))
+                XCTAssertEqual(used / whole, share, accuracy: 0.01, "\(petal.petalCount) petals at \(share)")
             }
         }
+        XCTAssertEqual([-0.5, 0, 0.25, 1, 2].map(PetalGeometry.scale(forShare:)), [0, 0, 0.5, 1, 1])
     }
 
-    func testAreaWithinRadiusMatchesASampledGrid() {
-        for count in [1, 3, 8] {
-            let petal = PetalGeometry(petalCount: count, index: 0, outerRadius: 75)
-            let radii: [CGFloat] = [30, 50, 70, 75]
-
-            let sample = sampledArea(of: petal, insideDisks: radii)
-
-            for (radius, covered) in zip(radii, sample.inside) {
-                XCTAssertEqual(Double(petal.area(withinRadius: radius)), covered, accuracy: 0.01 * sample.total, "\(count) petals within \(radius)")
+    func testTheUsedPartNeverLeavesItsPetal() {
+        for count in [2, 3, 5, 8] {
+            let petal = PetalGeometry(petalCount: count, index: 1, outerRadius: 75)
+            let whole = petal.path(in: center)
+            for share in [0.05, 0.3, 0.6, 0.9] {
+                let used = petal.path(in: center, scale: PetalGeometry.scale(forShare: share))
+                for sample in grid(over: used.boundingBoxOfPath, step: 1) where used.contains(sample) {
+                    XCTAssertTrue(whole.contains(sample), "\(count) petals at \(share)")
+                }
             }
-            XCTAssertEqual(petal.area(withinRadius: 10), 0)
-            XCTAssertEqual(petal.area(withinRadius: 21), 0, accuracy: 1e-9)
-            XCTAssertEqual(petal.area(withinRadius: 200), petal.area(withinRadius: 75))
         }
     }
 
     func testPetalsOfOneFlowerNeverShareAPoint() {
-        let step: CGFloat = 0.5
-        for count in 1...8 {
-            let petals = (0..<count).map { PetalGeometry(petalCount: count, index: $0, outerRadius: 75) }
+        let flowers = (2...12).map { count in (0..<count).map { PetalGeometry(petalCount: count, index: $0, outerRadius: 75) } }
+            + [FlowerGeometry.wreath(diameter: 150).petals]
+        for petals in flowers {
             let paths = petals.map { $0.path(in: center) }
-            var covered = [Int](repeating: 0, count: count)
-            var shared = 0
-            var y = center.y - 75 + step / 2
-            while y < center.y + 75 {
-                var x = center.x - 75 + step / 2
-                while x < center.x + 75 {
-                    let holders = paths.indices.filter { paths[$0].contains(CGPoint(x: x, y: y)) }
-                    for holder in holders { covered[holder] += 1 }
-                    if holders.count > 1 { shared += 1 }
-                    x += step
-                }
-                y += step
-            }
-
-            XCTAssertEqual(shared, 0, "\(count) petals")
-            for (petal, points) in zip(petals, covered) {
-                let area = Double(petal.area(withinRadius: 75))
-                XCTAssertEqual(Double(points) * Double(step * step), area, accuracy: 0.01 * area, "\(count) petals, index \(petal.index)")
-            }
+            let shared = grid(over: CGRect(x: center.x - 75, y: center.y - 75, width: 150, height: 150), step: 0.5)
+                .filter { sample in paths.filter { $0.contains(sample) }.count > 1 }
+            XCTAssertEqual(shared.count, 0, "\(petals.count) petals")
         }
     }
 
-    func testPetalsRunClockwiseFromTwelveOClock() {
+    func testPetalsRunClockwiseFromTwelveOClockAndTwoLeanLikeLeaves() {
         let paths = (0..<4).map { PetalGeometry(petalCount: 4, index: $0, outerRadius: 75).path(in: center) }
         // Twelve, three, six and nine o'clock on a y-down plane, 46 pt from the center.
         let compass = [
@@ -400,66 +419,36 @@ final class PetalGeometryTests: XCTestCase {
             CGPoint(x: center.x, y: center.y + 46),
             CGPoint(x: center.x - 46, y: center.y),
         ]
+        let pair = (0..<2).map { PetalGeometry(petalCount: 2, index: $0, outerRadius: 75).axisPoint(at: 1, in: center) }
 
         for (index, path) in paths.enumerated() {
             XCTAssertEqual(compass.map { path.contains($0) }, (0..<4).map { $0 == index }, "petal \(index)")
         }
-    }
-
-    func testAPetalIsPointedAtBothEndsAndFullPastItsMiddle() {
-        let path = PetalGeometry(petalCount: 3, index: 0, outerRadius: 75).path(in: center)
-        // The petal's axis points to 12 o'clock.
-        func point(radius: CGFloat, degrees: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + radius * cos(degrees * .pi / 180), y: center.y + radius * sin(degrees * .pi / 180))
-        }
-
-        XCTAssertTrue(path.contains(point(radius: 73, degrees: -90)))
-        XCTAssertTrue(path.contains(point(radius: 23, degrees: -90)))
-        XCTAssertFalse(path.contains(point(radius: 73, degrees: -96)))
-        XCTAssertFalse(path.contains(point(radius: 73, degrees: -84)))
-        XCTAssertFalse(path.contains(point(radius: 23, degrees: -100)))
-        XCTAssertFalse(path.contains(point(radius: 23, degrees: -80)))
-        XCTAssertTrue(path.contains(point(radius: 52, degrees: -110)))
-        XCTAssertTrue(path.contains(point(radius: 52, degrees: -70)))
-    }
-
-    func testAOnePetalFlowerIsABandNearTheRimAroundAnEmptyMiddle() {
-        let path = PetalGeometry(petalCount: 1, index: 0, outerRadius: 75).path(in: center)
-
-        for degrees in stride(from: CGFloat(0), to: 360, by: 30) {
-            let angle = degrees * .pi / 180
-            func point(_ radius: CGFloat) -> CGPoint { CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle)) }
-            XCTAssertTrue(path.contains(point(60)), "\(degrees) degrees")
-            XCTAssertFalse(path.contains(point(30)), "\(degrees) degrees")
-            XCTAssertFalse(path.contains(point(80)), "\(degrees) degrees")
-        }
+        XCTAssertGreaterThan(pair[0].x, center.x)
+        XCTAssertLessThan(pair[0].y, center.y)
+        XCTAssertEqual(pair[0].x + pair[1].x, 2 * center.x, accuracy: 1e-9)
+        XCTAssertEqual(pair[0].y + pair[1].y, 2 * center.y, accuracy: 1e-9)
     }
 
     private var center: CGPoint { CGPoint(x: 100, y: 100) }
 
-    // Counts the grid points the petal covers, in total and inside each disk around the flower's center.
-    private func sampledArea(of petal: PetalGeometry, insideDisks radii: [CGFloat]) -> (total: Double, inside: [Double]) {
-        let step: CGFloat = 0.25
-        let path = petal.path(in: center)
-        let box = path.boundingBoxOfPath
-        var total = 0
-        var inside = [Int](repeating: 0, count: radii.count)
-        var y = box.minY + step / 2
-        while y < box.maxY {
-            var x = box.minX + step / 2
-            while x < box.maxX {
-                if path.contains(CGPoint(x: x, y: y)) {
-                    total += 1
-                    let distance = hypot(x - center.x, y - center.y)
-                    for (offset, radius) in radii.enumerated() where distance <= radius {
-                        inside[offset] += 1
-                    }
-                }
-                x += step
-            }
-            y += step
+    private func distance(_ point: CGPoint) -> CGFloat {
+        hypot(point.x - center.x, point.y - center.y)
+    }
+
+    // A point beside the petal's axis, at a share of its length from its base.
+    private func point(on petal: PetalGeometry, along: CGFloat, across: CGFloat) -> CGPoint {
+        let onAxis = petal.axisPoint(at: along, in: center)
+        return CGPoint(x: onAxis.x + across * cos(petal.angle), y: onAxis.y + across * sin(petal.angle))
+    }
+
+    private func grid(over box: CGRect, step: CGFloat) -> [CGPoint] {
+        stride(from: box.minY + step / 2, to: box.maxY, by: step).flatMap { y in
+            stride(from: box.minX + step / 2, to: box.maxX, by: step).map { CGPoint(x: $0, y: y) }
         }
-        let cell = Double(step * step)
-        return (Double(total) * cell, inside.map { Double($0) * cell })
+    }
+
+    private func sampledArea(of path: CGPath) -> Double {
+        Double(grid(over: path.boundingBoxOfPath, step: 0.2).filter { path.contains($0) }.count) * 0.04
     }
 }

@@ -732,6 +732,294 @@ final class UsageStoreTests: XCTestCase {
 
     private var fetchedAt: Date { Date(timeIntervalSince1970: 1_800_000_000) }
 
+    func testTheMenuBarStyleAndTheAlertChoicesSurviveARestartAndDefaultsStayOutOfTheFile() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { _ in throw OMPClientError.invalidResponse }
+        store.alertDelivery = RecordingAlertDelivery(allows: true)
+        func savedKeys() throws -> Set<String> {
+            let data = try Data(contentsOf: directory.appendingPathComponent("settings.json"))
+            return Set(try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any]).keys)
+        }
+
+        await store.setMenuBarStyle(.summary)
+        await store.setAlert(.back, isOn: true)
+        await store.setAlert(.signIn, isOn: true)
+        XCTAssertEqual(try savedKeys(), ["menuBarStyle", "alertKinds"])
+
+        let restarted = UsageStore(persistence: AppPersistence(directoryURL: directory)) { _ in throw OMPClientError.invalidResponse }
+        restarted.alertDelivery = RecordingAlertDelivery(allows: true)
+        await restarted.start()
+        XCTAssertEqual(restarted.menuBarStyle, .summary)
+        XCTAssertEqual(restarted.alertKinds, [.back, .signIn])
+        XCTAssertFalse(restarted.alertsAreBlocked)
+
+        await restarted.setMenuBarStyle(.full)
+        await restarted.setAlert(.back, isOn: false)
+        await restarted.setAlert(.signIn, isOn: false)
+        XCTAssertEqual(try savedKeys(), [])
+        await restarted.shutdown()
+        await store.shutdown()
+    }
+
+    func testAnUnreadableStyleOrAlertKindFallsBackWithoutCostingTheOtherSettings() async throws {
+        let settings = try JSONDecoder().decode(
+            PersistedSettings.self,
+            from: Data(#"{"executablePath":"/x/omp","menuBarStyle":"from-the-future","alertKinds":["back","from-the-future"]}"#.utf8)
+        )
+
+        XCTAssertEqual(settings, PersistedSettings(executablePath: "/x/omp", alertKinds: [.back]))
+        XCTAssertEqual(
+            try JSONDecoder().decode(PersistedSettings.self, from: Data(#"{"menuBarStyle":3,"alertKinds":"back"}"#.utf8)),
+            PersistedSettings(executablePath: nil)
+        )
+    }
+
+    func testOnlyTheKindsTheUserTurnedOnAreDeliveredAndTurningOneOnTellsNoOldNews() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func snapshot(week: Double, signedOut: Bool) -> UsageSnapshot {
+            UsageSnapshot(
+                generatedAt: Date(),
+                reportDrafts: [Fixture.claude("a", week: week, fetchedAt: Date())],
+                accountProblems: signedOut ? [RealisticFixture.problem(provider: "openai-codex", label: "x@example.com")] : []
+            )
+        }
+        let fetcher = SequencedFetcher([
+            .success(snapshot(week: 100, signedOut: false)),
+            .success(snapshot(week: 1, signedOut: true)),
+            .success(snapshot(week: 2, signedOut: true)),
+            .success(snapshot(week: 100, signedOut: true)),
+            .success(snapshot(week: 1, signedOut: true))
+        ])
+        let delivery = RecordingAlertDelivery(allows: true)
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { try await fetcher.fetch($0) }
+        store.alertDelivery = delivery
+
+        await store.setAlert(.back, isOn: true)
+        await store.refresh()
+        await store.refresh()
+        let first = await delivery.titles
+        await store.setAlert(.signIn, isOn: true)
+        await store.refresh()
+        await store.refresh()
+        await store.refresh()
+        let all = await delivery.titles
+
+        XCTAssertEqual(first, ["Claude is back"])
+        XCTAssertEqual(all, ["Claude is back", "Claude is back"])
+        await store.shutdown()
+    }
+
+    func testAnAlertThatMacOSBlocksIsSaidInThePanel() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { _ in throw OMPClientError.invalidResponse }
+        store.alertDelivery = RecordingAlertDelivery(allows: false)
+
+        await store.setAlert(.back, isOn: true)
+        XCTAssertTrue(store.alertsAreBlocked)
+        await store.setAlert(.back, isOn: false)
+        XCTAssertFalse(store.alertsAreBlocked)
+        await store.shutdown()
+    }
+
+    func testAPermissionPromptThatNobodyAnswersNeverHoldsBackTheFirstRefresh() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let persistence = AppPersistence(directoryURL: directory)
+        _ = await persistence.save(settings: PersistedSettings(executablePath: nil, alertKinds: [.back]))
+        let snapshot = resetSnapshot
+        let store = UsageStore(persistence: persistence) { _ in snapshot }
+        let delivery = UnansweredAlertDelivery()
+        store.alertDelivery = delivery
+
+        await store.start()
+
+        XCTAssertEqual(store.snapshot, snapshot)
+        XCTAssertFalse(store.alertsAreBlocked)
+        await delivery.answer(false)
+        for _ in 0..<250 where !store.alertsAreBlocked { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.alertsAreBlocked)
+        await store.shutdown()
+    }
+
+    func testARefreshThatBeganBeforeAResetIsFollowedByAnother() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let snapshot = resetSnapshot
+        let fetcher = GatedFetcher(result: snapshot)
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { try await fetcher.fetch($0) }
+        store.savedResetLoader = { _, _ in [Self.login(3, "acct-1")] }
+        store.resetSpender = { _, _ in }
+        let detail = try XCTUnwrap(snapshot.providerDetail(of: "openai-codex", now: Date()))
+        await store.requestReset(for: detail.accounts[0], of: detail)
+
+        let early = Task { await store.refresh() }
+        await fetcher.waitForFirstCall()
+        let spend = Task { await store.spendOfferedReset() }
+        func hasFinished() -> Bool {
+            if case .finished? = store.resetStage { true } else { false }
+        }
+        for _ in 0..<500 where !hasFinished() { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(hasFinished())
+        await fetcher.releaseFirstCall()
+        await spend.value
+        await early.value
+
+        let calls = await fetcher.callCount()
+        XCTAssertEqual(calls, 2)
+        await store.shutdown()
+    }
+
+    func testAHistoryLoadsOnceKeepsTheLastOneAfterAFailureAndIsNeverAskedForAntigravity() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = UsageHistory(provider: "anthropic", loadedAt: Date().addingTimeInterval(-3_600), series: [])
+        let fresh = UsageHistory(provider: "anthropic", loadedAt: Date(), series: [])
+        let loader = SequencedHistoryLoader([.success(old), .failure(.timedOut), .success(fresh)])
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { _ in throw OMPClientError.invalidResponse }
+        store.historyLoader = { provider, _ in try await loader.load(provider) }
+
+        await store.loadHistory(of: "anthropic")
+        XCTAssertEqual(store.histories["anthropic"], .loaded(old))
+        await store.loadHistory(of: "anthropic")
+        XCTAssertEqual(store.histories["anthropic"], .failed(message: "OMP did not finish within 30 seconds.", last: old))
+        await store.loadHistory(of: "anthropic")
+        XCTAssertEqual(store.histories["anthropic"], .loaded(fresh))
+        await store.loadHistory(of: "anthropic")
+        await store.loadHistory(of: "antigravity")
+
+        let providers = await loader.providers
+        XCTAssertEqual(providers, ["anthropic", "anthropic", "anthropic"])
+        XCTAssertNil(store.histories["antigravity"])
+        await store.shutdown()
+    }
+
+    func testASavedResetIsSpentOnceOnlyAfterTheUserConfirmsTheOffer() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = await refreshedStore(resetSnapshot, directory: directory)
+        let spends = HelloRecorder()
+        store.savedResetLoader = { _, _ in [Self.login(3, "acct-1"), Self.login(4, "acct-2")] }
+        store.resetSpender = { target, _ in await spends.record(target) }
+        let detail = try XCTUnwrap(store.snapshot?.providerDetail(of: "openai-codex", now: Date()))
+
+        await store.requestReset(for: detail.accounts[1], of: detail)
+        guard case .offered(let request, let offer)? = store.resetStage else { return XCTFail("An offer must wait for the user.") }
+        XCTAssertEqual(request.accountName, "Codex 2")
+        XCTAssertEqual(offer.target, "openai-codex/4")
+        let before = await spends.providers
+        XCTAssertEqual(before, [])
+
+        // A double click asks twice before the first spend has finished.
+        let first = Task { await store.spendOfferedReset() }
+        let second = Task { await store.spendOfferedReset() }
+        await first.value
+        await second.value
+
+        let after = await spends.providers
+        XCTAssertEqual(after, ["openai-codex/4"])
+        XCTAssertEqual(store.resetStage, .finished(request, message: "Codex 2 was reset.", didReset: true))
+        store.dismissReset()
+        XCTAssertNil(store.resetStage)
+        await store.shutdown()
+    }
+
+    func testNoResetIsOfferedWhenOMPDoesNotSayWhichLoginTheAccountIs() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = await refreshedStore(resetSnapshot, directory: directory)
+        let detail = try XCTUnwrap(store.snapshot?.providerDetail(of: "openai-codex", now: Date()))
+
+        // Nobody's login, and two logins that are the same account.
+        for logins in [[Self.login(9, "acct-9")], [Self.login(3, "acct-1"), Self.login(7, "acct-1")]] {
+            store.savedResetLoader = { _, _ in logins }
+            await store.requestReset(for: detail.accounts[0], of: detail)
+            guard case .finished(_, let message, false)? = store.resetStage else { return XCTFail("A doubtful login must not be offered a spend.") }
+            XCTAssertEqual(message, "OMP does not say which login Codex 1 is, so Quotablet used nothing.")
+            store.dismissReset()
+        }
+        await store.shutdown()
+    }
+
+    func testAFailedSpendSaysWhatOMPSaidAndMakesNoClaimWhenTheOutcomeIsUnknown() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = await refreshedStore(resetSnapshot, directory: directory)
+        store.savedResetLoader = { _, _ in [Self.login(3, "acct-1")] }
+        let detail = try XCTUnwrap(store.snapshot?.providerDetail(of: "openai-codex", now: Date()))
+        func message(after error: any Error & Sendable) async -> String? {
+            store.resetSpender = { _, _ in throw error }
+            await store.requestReset(for: detail.accounts[0], of: detail)
+            await store.spendOfferedReset()
+            defer { store.dismissReset() }
+            guard case .finished(_, let message, false)? = store.resetStage else { return nil }
+            return message
+        }
+
+        let refused = await message(after: SavedResetError.refused("no saved resets available to spend."))
+        let unknown = await message(after: OMPClientError.timedOut)
+
+        XCTAssertEqual(refused, "no saved resets available to spend.")
+        XCTAssertEqual(unknown, "OMP did not finish within 30 seconds. Check the account before you try again.")
+        await store.shutdown()
+    }
+
+    func testASignInThatCannotOpenSaysSoAndTheNextOneClearsIt() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { _ in throw OMPClientError.invalidResponse }
+        store.signInOpener = { _ in false }
+        await store.setCLIPath("/bin/sh")
+
+        store.signIn(to: "openai-codex")
+        XCTAssertEqual(store.signInError, "The sign-in could not be opened in a terminal.")
+        var opened: [String]?
+        store.signInOpener = { command in
+            opened = command.arguments
+            return true
+        }
+        store.signIn(to: "openai-codex")
+        XCTAssertNil(store.signInError)
+        XCTAssertEqual(opened, ["login", "openai-codex"])
+        await store.setCLIPath("/missing/omp")
+        store.signIn(to: "openai-codex")
+        XCTAssertEqual(store.signInError, OMPClientError.configuredExecutableUnavailable.errorDescription)
+        await store.shutdown()
+    }
+
+    func testTheSummaryStyleSpeaksHowManyAccountsAreReadyFirst() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = await refreshedStore(resetSnapshot, directory: directory)
+
+        await store.setMenuBarStyle(.summary)
+
+        XCTAssertTrue(store.menuBarAccessibilityLabel(now: Date()).hasPrefix("1 of 3 accounts ready. Codex 73% used across 3 accounts."))
+        await store.shutdown()
+    }
+
+    private func temporaryDirectory() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("QuotabletTests-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    // Two Codex accounts that ran out with resets saved, and one that did not.
+    private var resetSnapshot: UsageSnapshot {
+        UsageSnapshot(generatedAt: Date(), reportDrafts: [("acct-1", 100.0), ("acct-2", 100), ("acct-3", 20)].map { id, used in
+            Fixture.report("openai-codex", id, fetchedAt: Date(), resetCredits: ResetCredits(available: 2), [
+                Fixture.quota("openai-codex", "openai-codex:secondary", "7 days", used: used, window: ("7 days", 168))
+            ])
+        })
+    }
+
+    nonisolated private static func login(_ credentialID: Int, _ accountID: String) -> SavedResetLogin {
+        SavedResetLogin(
+            provider: "openai-codex", credentialID: credentialID, facts: AccountFacts(accountID: accountID),
+            available: 2, redeemable: 2, nextCreditID: nil, obstacle: nil, credits: []
+        )
+    }
+
     private func refreshedStore(_ snapshot: UsageSnapshot, directory: URL) async -> UsageStore {
         let fetcher = SequencedFetcher([.success(snapshot)])
         let store = UsageStore(persistence: AppPersistence(directoryURL: directory)) { configuration in
@@ -906,5 +1194,54 @@ private actor HelloRecorder {
 
     func record(_ provider: String) {
         providers.append(provider)
+    }
+}
+
+private actor RecordingAlertDelivery: AlertDelivery {
+    private let allows: Bool
+    private(set) var titles: [String] = []
+
+    init(allows: Bool) {
+        self.allows = allows
+    }
+
+    func authorize() -> Bool { allows }
+
+    func deliver(_ alerts: [UsageAlert]) {
+        titles += alerts.map(\.title)
+    }
+}
+
+// Stands in for a permission prompt that stays open until `answer`.
+private actor UnansweredAlertDelivery: AlertDelivery {
+    private var waiting: [CheckedContinuation<Bool, Never>] = []
+    private var reply: Bool?
+
+    func authorize() async -> Bool {
+        if let reply { return reply }
+        return await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func answer(_ allowed: Bool) {
+        reply = allowed
+        waiting.forEach { $0.resume(returning: allowed) }
+        waiting = []
+    }
+
+    func deliver(_ alerts: [UsageAlert]) {}
+}
+
+private actor SequencedHistoryLoader {
+    private var outcomes: [Result<UsageHistory, OMPClientError>]
+    private(set) var providers: [String] = []
+
+    init(_ outcomes: [Result<UsageHistory, OMPClientError>]) {
+        self.outcomes = outcomes
+    }
+
+    func load(_ provider: String) throws -> UsageHistory {
+        providers.append(provider)
+        guard !outcomes.isEmpty else { throw OMPClientError.invalidResponse }
+        return try outcomes.removeFirst().get()
     }
 }

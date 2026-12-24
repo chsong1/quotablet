@@ -75,7 +75,8 @@ final class AntigravityClientTests: XCTestCase {
         XCTAssertEqual(usage.measured.map(\.quota.limitID), ["gemini-weekly"])
         XCTAssertEqual(try XCTUnwrap(usage.usedFraction), 0.8, accuracy: 0.0001)
         XCTAssertEqual(usage.spokenSummary, "Antigravity 80% used, 1 account")
-        XCTAssertEqual(account.urgency, .exhausted)
+        // The Claude and GPT models ran out, and the Gemini ones have a limit of their own.
+        XCTAssertEqual(account.status, .partlyExhausted)
         XCTAssertEqual(account.windows.map(\.name.short), ["Gemini 7d", "Gemini 5h", "Claude/GPT 7d", "Claude/GPT 5h"])
         XCTAssertEqual(account.windows.map(\.name.spoken), [
             "Gemini Models 7 day",

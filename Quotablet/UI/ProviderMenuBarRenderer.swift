@@ -49,8 +49,9 @@ struct RoundedSquareGeometry: Equatable, Sendable {
     }
 }
 
-// The menu bar image: for each provider, its logo and the used share of the provider's combined limit.
-// A provider with no logo file gets a lettered badge that fills as the share grows.
+// The menu bar image. Two styles draw each provider's logo beside the used share of its combined limit, as a percent or as a small bar.
+// The third draws one flower for all providers and how many accounts are ready. A provider with no logo file gets a lettered badge that fills as
+// the share grows.
 //
 // A logo is drawn exactly as its file provides it, trimmed to its artwork and scaled to one height. It is never
 // tinted, dimmed, masked or outlined, because the brands forbid altering their marks. Only the text beside it
@@ -74,13 +75,25 @@ enum ProviderMenuBarRenderer {
     private static let problemDotDiameter: CGFloat = 4
     private static let problemDotGap: CGFloat = 3
 
+    private static let barSize = CGSize(width: 3.5, height: 14)
+    private static let logoBarGap: CGFloat = 3
+    // The petals of the summary's flower. As many are lit as the share of accounts that is ready.
+    private static let summaryPetals = 6
+
+    // What stands beside a provider's mark.
+    private enum Figure: Sendable {
+        case text(String)
+        case bar(Double?)
+    }
+
     private struct Item: Sendable {
         let provider: String
         let letter: String
         let usedFraction: Double?
         let isStale: Bool
-        let text: String
-        let textAdvance: CGFloat
+        let figure: Figure
+        let figureWidth: CGFloat
+        let figureGap: CGFloat
         let hasProblem: Bool
     }
 
@@ -89,7 +102,7 @@ enum ProviderMenuBarRenderer {
         let logo: ProviderLogo?
         let originX: CGFloat
         let markWidth: CGFloat
-        let textX: CGFloat
+        let figureX: CGFloat
         // Where the problem dot starts. Nil when no account of the provider has a problem.
         let dotX: CGFloat?
     }
@@ -99,21 +112,63 @@ enum ProviderMenuBarRenderer {
         let width: CGFloat
     }
 
-    static func image(for providers: [ProviderUsage], logos: ProviderLogoCatalog) -> NSImage {
-        let items = providers.map(item(for:))
+    static func image(for providers: [ProviderUsage], style: MenuBarStyle = .full, logos: ProviderLogoCatalog) -> NSImage {
+        if style == .summary { return summaryImage(for: providers) }
+        let items = providers.map { item(for: $0, style: style) }
         let onDark = arrange(items, appearance: .dark, logos: logos)
         let onLight = arrange(items, appearance: .light, logos: logos)
         // The two differ only when a provider's dark and light files have different shapes. The image fits the wider one.
-        let width = max(onDark.width, onLight.width)
+        return image(width: max(onDark.width, onLight.width)) { appearance, context in
+            draw(LogoAppearance(appearance) == .dark ? onDark : onLight, appearance: appearance, in: context)
+        }
+    }
+
+    // One flower, and how many of the shown providers' accounts are ready out of those that say.
+    private static func summaryImage(for providers: [ProviderUsage]) -> NSImage {
+        let readiness = providers.map(\.readiness).reduce(.none, +)
+        let text = readiness.known == 0 ? UsageFormatting.usedPercent(nil) : "\(readiness.ready)/\(readiness.known)"
+        let lit = litPetals(readiness)
+        let isStale = !providers.isEmpty && providers.allSatisfy(\.isStale)
+        let hasProblem = providers.contains { $0.problemCount > 0 }
+        let textX = height + logoTextGap
+        let textEnd = (textX + advance(of: text, font: textFont())).rounded(.up)
+        return image(width: hasProblem ? textEnd + problemDotGap + problemDotDiameter : textEnd) { appearance, context in
+            let inks = Inks(appearance)
+            let ink = isStale ? inks.quiet : inks.text
+            let flower = FlowerGeometry(petalCount: summaryPetals, diameter: height)
+            context.setShouldAntialias(true)
+            context.saveGState()
+            // The petals are laid out with y down, and AppKit draws the menu bar with y up.
+            context.translateBy(x: 0, y: height)
+            context.scaleBy(x: 1, y: -1)
+            for petal in flower.petals {
+                context.setFillColor(petal.index < lit ? ink : ink.copy(alpha: ink.alpha * trackAlpha) ?? ink)
+                context.addPath(petal.path(in: flower.center))
+                context.fillPath()
+            }
+            context.restoreGState()
+            drawText(text, at: textX, color: ink, in: context)
+            if hasProblem { drawProblemDot(at: textEnd + problemDotGap, color: inks.problem, in: context) }
+        }
+    }
+
+    // Rounds to whole petals, and keeps one dark while an account is out and one lit while an account is ready.
+    static func litPetals(_ readiness: AccountReadiness) -> Int {
+        guard readiness.known > 0, readiness.ready > 0 else { return 0 }
+        guard readiness.ready < readiness.known else { return summaryPetals }
+        let share = Double(readiness.ready) / Double(readiness.known)
+        return min(max(Int((share * Double(summaryPetals)).rounded()), 1), summaryPetals - 1)
+    }
+
+    private static func image(width: CGFloat, drawing: @escaping @Sendable (NSAppearance, CGContext) -> Void) -> NSImage {
         // AppKit runs the handler on whichever thread draws the image, so it must not inherit the main actor.
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { @Sendable destination in
             guard width > 0, let context = NSGraphicsContext.current?.cgContext else { return false }
-            // The handler runs again whenever the menu bar changes appearance, so the variant is chosen here and not when the image is built.
-            let appearance = NSAppearance.currentDrawing()
             context.saveGState()
             context.translateBy(x: destination.minX, y: destination.minY)
             context.scaleBy(x: destination.width / width, y: destination.height / height)
-            draw(LogoAppearance(appearance) == .dark ? onDark : onLight, appearance: appearance, in: context)
+            // The handler runs again whenever the menu bar changes appearance, so the appearance is read here and not when the image is built.
+            drawing(NSAppearance.currentDrawing(), context)
             context.restoreGState()
             return true
         }
@@ -121,15 +176,17 @@ enum ProviderMenuBarRenderer {
         return image
     }
 
-    private static func item(for usage: ProviderUsage) -> Item {
+    private static func item(for usage: ProviderUsage, style: MenuBarStyle) -> Item {
         let text = UsageFormatting.usedPercent(usage.usedFraction)
+        let isCompact = style == .compact
         return Item(
             provider: usage.provider,
             letter: ProviderRegistry.badgeLetter(for: usage.provider),
             usedFraction: usage.usedFraction,
             isStale: usage.isStale,
-            text: text,
-            textAdvance: advance(of: text, font: textFont()),
+            figure: isCompact ? .bar(usage.usedFraction) : .text(text),
+            figureWidth: isCompact ? barSize.width : advance(of: text, font: textFont()),
+            figureGap: isCompact ? logoBarGap : logoTextGap,
             hasProblem: usage.problemCount > 0
         )
     }
@@ -140,45 +197,79 @@ enum ProviderMenuBarRenderer {
         for item in items {
             let logo = logos.logo(for: item.provider, appearance: appearance)
             let markWidth = logo.map { logoHeight * $0.aspectRatio } ?? badgeSide
-            // Whole points keep the text on the pixel grid at 1x.
-            let textX = (originX + markWidth + logoTextGap).rounded(.up)
-            let textEnd = (textX + item.textAdvance).rounded(.up)
-            // The dot follows the text, so a provider with a problem keeps its logo and its text where they were.
-            let dotX = item.hasProblem ? textEnd + problemDotGap : nil
-            placements.append(Placement(item: item, logo: logo, originX: originX, markWidth: markWidth, textX: textX, dotX: dotX))
-            originX = (dotX.map { $0 + problemDotDiameter } ?? textEnd) + providerGap
+            // Whole points keep the figure on the pixel grid at 1x.
+            let figureX = (originX + markWidth + item.figureGap).rounded(.up)
+            let figureEnd = (figureX + item.figureWidth).rounded(.up)
+            // The dot follows the figure, so a provider with a problem keeps its logo and its figure where they were.
+            let dotX = item.hasProblem ? figureEnd + problemDotGap : nil
+            placements.append(Placement(item: item, logo: logo, originX: originX, markWidth: markWidth, figureX: figureX, dotX: dotX))
+            originX = (dotX.map { $0 + problemDotDiameter } ?? figureEnd) + providerGap
         }
         return Arrangement(placements: placements, width: placements.isEmpty ? 0 : originX - providerGap)
     }
 
-    private static func draw(_ arrangement: Arrangement, appearance: NSAppearance, in context: CGContext) {
-        var ink = CGColor(gray: 0, alpha: 1)
-        var quietInk = ink
-        var problemInk = ink
-        appearance.performAsCurrentDrawingAppearance {
-            ink = NSColor.labelColor.cgColor
-            quietInk = NSColor.secondaryLabelColor.cgColor
-            problemInk = NSColor.systemRed.cgColor
+    // The system colors an appearance gives the figures, the stale ones, and the problem dot.
+    private struct Inks {
+        private(set) var text = CGColor(gray: 0, alpha: 1)
+        private(set) var quiet = CGColor(gray: 0, alpha: 1)
+        private(set) var problem = CGColor(gray: 0, alpha: 1)
+
+        init(_ appearance: NSAppearance) {
+            appearance.performAsCurrentDrawingAppearance {
+                text = NSColor.labelColor.cgColor
+                quiet = NSColor.secondaryLabelColor.cgColor
+                problem = NSColor.systemRed.cgColor
+            }
         }
-        let font = textFont()
-        // A whole-point baseline keeps the flat strokes of digits crisp at 1x.
-        let baseline = ((height - font.capHeight) / 2).rounded()
+    }
+
+    private static func draw(_ arrangement: Arrangement, appearance: NSAppearance, in context: CGContext) {
+        let inks = Inks(appearance)
         context.setShouldAntialias(true)
-        context.setShouldSmoothFonts(false)
         for placement in arrangement.placements {
             if let logo = placement.logo {
                 let box = CGRect(x: placement.originX, y: (height - logoHeight) / 2, width: placement.markWidth, height: logoHeight)
                 logo.draw(in: box)
             } else {
-                drawBadge(placement.item, at: placement.originX, ink: ink, in: context)
+                drawBadge(placement.item, at: placement.originX, ink: inks.text, in: context)
             }
-            let textInk = placement.item.isStale ? quietInk : ink
-            drawText(placement.item.text, font: font, at: CGPoint(x: placement.textX, y: baseline), color: textInk, in: context)
-            if let dotX = placement.dotX {
-                context.setFillColor(problemInk)
-                context.fillEllipse(in: CGRect(x: dotX, y: (height - problemDotDiameter) / 2, width: problemDotDiameter, height: problemDotDiameter))
+            let ink = placement.item.isStale ? inks.quiet : inks.text
+            switch placement.item.figure {
+            case .text(let text): drawText(text, at: placement.figureX, color: ink, in: context)
+            case .bar(let fraction): drawBar(fraction, at: placement.figureX, ink: ink, in: context)
             }
+            if let dotX = placement.dotX { drawProblemDot(at: dotX, color: inks.problem, in: context) }
         }
+    }
+
+    private static func drawProblemDot(at originX: CGFloat, color: CGColor, in context: CGContext) {
+        context.setFillColor(color)
+        context.fillEllipse(in: CGRect(x: originX, y: (height - problemDotDiameter) / 2, width: problemDotDiameter, height: problemDotDiameter))
+    }
+
+    // Fills from the bottom over a pale track. An unknown share is an outline, so it never reads as an empty or a full bar.
+    private static func drawBar(_ fraction: Double?, at originX: CGFloat, ink: CGColor, in context: CGContext) {
+        let track = CGRect(x: originX, y: (height - barSize.height) / 2, width: barSize.width, height: barSize.height)
+        let radius = barSize.width / 2
+        func capsule(_ rect: CGRect, inset: CGFloat = 0) -> CGPath {
+            CGPath(roundedRect: rect.insetBy(dx: inset, dy: inset), cornerWidth: radius - inset, cornerHeight: radius - inset, transform: nil)
+        }
+        guard let fraction else {
+            context.setStrokeColor(ink)
+            context.setLineWidth(outlineWidth)
+            context.addPath(capsule(track, inset: outlineWidth / 2))
+            context.strokePath()
+            return
+        }
+        context.setFillColor(ink.copy(alpha: ink.alpha * trackAlpha) ?? ink)
+        context.addPath(capsule(track))
+        context.fillPath()
+        guard fraction > 0 else { return }
+        // The rounded ends need the bar's width, so a small share still shows as a dot.
+        let filled = max(barSize.height * CGFloat(min(fraction, 1)), barSize.width)
+        context.setFillColor(ink)
+        context.addPath(capsule(CGRect(x: track.minX, y: track.minY, width: track.width, height: filled)))
+        context.fillPath()
     }
 
     private static func drawBadge(_ item: Item, at originX: CGFloat, ink: CGColor, in context: CGContext) {
@@ -273,11 +364,14 @@ enum ProviderMenuBarRenderer {
         CTLineDraw(line, context)
     }
 
-    private static func drawText(_ text: String, font: NSFont, at origin: CGPoint, color: CGColor, in context: CGContext) {
+    private static func drawText(_ text: String, at originX: CGFloat, color: CGColor, in context: CGContext) {
+        let font = textFont()
         context.saveGState()
+        context.setShouldSmoothFonts(false)
         context.setFillColor(color)
         context.textMatrix = .identity
-        context.textPosition = origin
+        // A whole-point baseline keeps the flat strokes of digits crisp at 1x.
+        context.textPosition = CGPoint(x: originX, y: ((height - font.capHeight) / 2).rounded())
         CTLineDraw(typeset(text, font: font), context)
         context.restoreGState()
     }

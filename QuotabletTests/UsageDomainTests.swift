@@ -452,7 +452,10 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(ids.sorted(by: ProviderRegistry.ranksBefore), ["anthropic", "openai-codex", "xai-oauth", "Cursor", "google-ai-ultra", "antigravity", "groq", "mistral"])
     }
 
-    func testAnAccountTakesTheStatusOfItsMostUrgentQuota() {
+    func testAnAccountTakesTheStatusOfItsMostUrgentQuotaAndIsExhaustedOnlyWithNothingLeft() {
+        func fable(_ status: UsageLimitStatus, remaining: Double) -> UsageQuotaDraft {
+            quota(id: "fable", windowID: "7d", windowLabel: "7 Day", durationMilliseconds: 604_800_000, label: "Claude 7 Day (Fable)", status: status, remainingPercent: remaining)
+        }
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(accountID: "acct-a", quotas: [quota(id: "session", remainingPercent: 80)]),
             report(accountID: "acct-b", quotas: [quota(id: "session", status: .nearLimit, remainingPercent: 8)]),
@@ -460,12 +463,14 @@ final class UsageDomainTests: XCTestCase {
                 quota(id: "session", status: .nearLimit, remainingPercent: 8),
                 quota(id: "weekly", windowID: "7d", status: .exhausted, remainingPercent: 0)
             ]),
-            report(accountID: "acct-d", quotas: [])
+            report(accountID: "acct-d", quotas: []),
+            // One model family ran out, and the account still works for the others.
+            report(accountID: "acct-e", quotas: [quota(id: "session", remainingPercent: 80), fable(.exhausted, remaining: 0)]),
+            report(accountID: "acct-f", quotas: [quota(id: "session", remainingPercent: 80), fable(.nearLimit, remaining: 5)])
         ])
 
-        XCTAssertEqual(snapshot.reports.map(\.accountStatus), [.ok, .nearLimit, .exhausted, .ok])
-        XCTAssertLessThan(AccountStatus.exhausted, .nearLimit)
-        XCTAssertLessThan(AccountStatus.nearLimit, .ok)
+        XCTAssertEqual(snapshot.reports.map { $0.status(at: timestamp) }, [.ok, .nearLimit, .exhausted, .ok, .partlyExhausted, .nearLimit])
+        XCTAssertEqual(AccountStatus.allCases.sorted(), [.exhausted, .partlyExhausted, .nearLimit, .runsOutEarly, .ok])
     }
 
     func testCountdownGivesTheTimeLeftPrintedAndSpokenAndSeparatesAPassedResetFromAnUnknownOne() {
@@ -557,8 +562,8 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(attention["cursor"], ProviderAttention(exhaustedAccounts: 0, nearLimitAccounts: 0))
         // The scoped quota leaves the account unmeasured, and the account still counts.
         XCTAssertEqual(attention["xai-oauth"], ProviderAttention(exhaustedAccounts: 1, nearLimitAccounts: 0))
-        XCTAssertEqual(attention["anthropic"]?.badge, AttentionBadge(urgency: .exhausted, count: 1))
-        XCTAssertEqual(attention["openai-codex"]?.badge, AttentionBadge(urgency: .nearLimit, count: 1))
+        XCTAssertEqual(attention["anthropic"]?.badge, AttentionBadge(status: .exhausted, count: 1))
+        XCTAssertEqual(attention["openai-codex"]?.badge, AttentionBadge(status: .nearLimit, count: 1))
         XCTAssertNil(try XCTUnwrap(attention["cursor"]).badge)
         XCTAssertEqual(attention["anthropic"]?.spokenParts, ["1 exhausted", "2 near limit"])
     }
@@ -679,7 +684,8 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(detail.accounts[0].windows.map(\.name.short), ["4 Hydrogen", "4 Neon", "4 Carbon", "3.5 Flash-Lite"])
         XCTAssertEqual(detail.accounts[0].windows.map(\.name.spoken), ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"])
         XCTAssertEqual(detail.accounts[1].windows.map(\.name.short), ["4 Neon", "Gemma 4"])
-        XCTAssertEqual(detail.accounts[1].urgency, .exhausted)
+        // Each model has an allowance of its own, so one that ran out leaves the account working.
+        XCTAssertEqual(detail.accounts[1].status, .partlyExhausted)
         // Monthly allowance carries no 7d weekly window, so weekly idle-window hellos never fire for it.
         XCTAssertNil(detail.accounts[0].weeklyWindow)
         XCTAssertFalse(detail.accounts[0].startsNewWeek(after: timestamp.addingTimeInterval(-86_400)))
@@ -775,11 +781,13 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(accounts[0].accessibilityLabel(accountLabel: "Account 1", now: timestamp), "Account 1, 5 hour 30% used")
         XCTAssertEqual(
             accounts[1].accessibilityLabel(accountLabel: "Account 2", now: timestamp),
-            "Account 2, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used; 7 day Fable 78% used"
+            "Account 2, near limit, 7 day 91% used, resets in 3 days 23 hours, "
+                + "runs out in 7 hours 13 minutes at this pace, 3 days 15 hours before the reset; 5 hour 0% used; 7 day Fable 78% used"
         )
         XCTAssertEqual(
             accounts[1].accessibilityLabel(accountLabel: "person@example.invalid", now: timestamp),
-            "person@example.invalid, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used; 7 day Fable 78% used"
+            "person@example.invalid, near limit, 7 day 91% used, resets in 3 days 23 hours, "
+                + "runs out in 7 hours 13 minutes at this pace, 3 days 15 hours before the reset; 5 hour 0% used; 7 day Fable 78% used"
         )
         XCTAssertEqual(
             accounts[2].accessibilityLabel(accountLabel: "Account 3", now: timestamp),
@@ -1070,9 +1078,9 @@ final class UsageDomainTests: XCTestCase {
         let usage = try XCTUnwrap(snapshot.providerUsage(now: timestamp).first)
         let accounts = try XCTUnwrap(snapshot.providerDetail(of: "xai-oauth", now: timestamp)).accounts
 
-        XCTAssertEqual(snapshot.reports.map(\.accountStatus), [.ok, .exhausted])
+        XCTAssertEqual(snapshot.reports.map { $0.status(at: timestamp) }, [.ok, .exhausted])
         XCTAssertEqual(usage.attention, ProviderAttention(exhaustedAccounts: 1, nearLimitAccounts: 0))
-        XCTAssertEqual(accounts.map(\.urgency), [nil, .exhausted])
+        XCTAssertEqual(accounts.map(\.status), [.ok, .exhausted])
     }
 
     func testAProviderPageShowsTheSharedPoolWithItsProductUsageBeneathIt() throws {
@@ -1356,7 +1364,9 @@ final class StatusInkTests: XCTestCase {
     func testEachInkReadsAtFourPointFiveToOneOnItsRowInBothAppearances() throws {
         let containers: [(status: AccountStatus, dark: ColorProbe.RGB, light: ColorProbe.RGB)] = [
             (.exhausted, ColorProbe.RGB(bytes: 61, 44, 43), ColorProbe.RGB(bytes: 224, 206, 204)),
+            (.partlyExhausted, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
             (.nearLimit, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
+            (.runsOutEarly, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
             (.ok, ColorProbe.RGB(bytes: 48, 48, 48), ColorProbe.RGB(bytes: 214, 214, 214))
         ]
 

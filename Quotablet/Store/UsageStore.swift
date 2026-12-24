@@ -36,6 +36,17 @@ final class UsageStore {
     private(set) var hiddenMenuBarProviders: Set<String> = []
     // Whether a refresh that finds a window OMP has not started sends the hello that starts it.
     private(set) var startsIdleWindows = false
+    private(set) var menuBarStyle = MenuBarStyle.full
+    // What the user wants to be notified about.
+    private(set) var alertKinds: Set<UsageAlertKind> = []
+    // The user turned an alert on, and macOS does not let Quotablet show it.
+    private(set) var alertsAreBlocked = false
+    // What OMP recorded of each provider whose trend was opened, by provider id.
+    private(set) var histories: [String: HistoryState] = [:]
+    // The saved reset the user is about to use. One account at a time.
+    private(set) var resetStage: ResetStage?
+    // Why the last sign-in did not open.
+    private(set) var signInError: String?
     private(set) var logos = ProviderLogoCatalog.bundled
     private(set) var revealsIdentifiers = true
     private(set) var presentationDate = Date()
@@ -47,6 +58,19 @@ final class UsageStore {
     @ObservationIgnored var helloSender: @Sendable (String, CLIConfiguration) async throws -> Void = { provider, configuration in
         try await OMPClient().sayHello(provider: provider, configuration: configuration)
     }
+    // The commands behind the trend, the saved resets and the sign-in. A test replaces them; the app runs OMP or the Antigravity CLI.
+    @ObservationIgnored var historyLoader: @Sendable (String, CLIConfiguration) async throws -> UsageHistory = { provider, configuration in
+        try await OMPClient().history(provider: provider, configuration: configuration)
+    }
+    @ObservationIgnored var savedResetLoader: @Sendable (String, CLIConfiguration) async throws -> [SavedResetLogin] = { provider, configuration in
+        try await OMPClient().savedResets(provider: provider, configuration: configuration)
+    }
+    @ObservationIgnored var resetSpender: @Sendable (String, CLIConfiguration) async throws -> Void = { target, configuration in
+        try await OMPClient().spendReset(target, configuration: configuration)
+    }
+    @ObservationIgnored var signInOpener: @MainActor (SignInCommand) -> Bool = { $0.open() }
+    @ObservationIgnored var alertDelivery: any AlertDelivery = SilentAlertDelivery()
+    @ObservationIgnored private var alertTracker = UsageAlertTracker()
     // The last hello sent for each provider, so a cached report cannot ask for another one straight away.
     @ObservationIgnored private var helloAttempts: [String: Date] = [:]
     // The weekly reset time last seen for each account, so a refresh can tell a new week from the same one.
@@ -106,7 +130,8 @@ final class UsageStore {
             let reason = providers.isEmpty ? "No quota is available for the menu bar." : "Every provider is hidden from the menu bar."
             return "Quotablet. \(reason) \(age)"
         }
-        return "\(shown.spokenSummary). \(age)"
+        let lead = menuBarStyle == .summary ? shown.map(\.readiness).reduce(.none, +).phrase.map { "\($0). " } ?? "" : ""
+        return "\(lead)\(shown.spokenSummary). \(age)"
     }
 
     private func shownInMenuBar(_ providers: [ProviderUsage]) -> [ProviderUsage] {
@@ -138,12 +163,18 @@ final class UsageStore {
         antigravityExecutablePath = Self.normalizedPath(stored.settings.antigravityExecutablePath)
         hiddenMenuBarProviders = stored.settings.hiddenMenuBarProviders
         startsIdleWindows = stored.settings.startsIdleWindows
+        menuBarStyle = stored.settings.menuBarStyle
+        alertKinds = stored.settings.alertKinds
         reloadLogosIfChanged()
         snapshot = stored.snapshot
         snapshotOrigin = stored.snapshot == nil ? nil : .cached
         if let snapshot = stored.snapshot {
             recordWeeklyResets(in: snapshot, now: presentationDate)
+            // Read as of when it was saved, so what was already true then raises no alert now.
+            alertTracker.prime(with: snapshot, now: snapshot.generatedAt)
         }
+        // macOS can hold its answer until the user replies to a prompt, so the first refresh does not wait for it.
+        if !alertKinds.isEmpty { Task { await checkAlertPermission() } }
         let interval = presentationInterval
         presentationTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -243,6 +274,109 @@ final class UsageStore {
         guard !isShuttingDown, starts != startsIdleWindows else { return }
         startsIdleWindows = starts
         await persistSettings()
+    }
+
+    func setMenuBarStyle(_ style: MenuBarStyle) async {
+        guard !isShuttingDown, style != menuBarStyle else { return }
+        menuBarStyle = style
+        await persistSettings()
+    }
+
+    // Turns one kind of alert on or off. Turning one on asks macOS for permission the first time.
+    func setAlert(_ kind: UsageAlertKind, isOn: Bool) async {
+        guard !isShuttingDown, alertKinds.contains(kind) != isOn else { return }
+        if isOn { alertKinds.insert(kind) } else { alertKinds.remove(kind) }
+        await persistSettings()
+        if isOn {
+            await checkAlertPermission()
+        } else if alertKinds.isEmpty {
+            alertsAreBlocked = false
+        }
+    }
+
+    // The user can turn every alert off while macOS still asks.
+    private func checkAlertPermission() async {
+        let isAllowed = await alertDelivery.authorize()
+        alertsAreBlocked = !isAllowed && !alertKinds.isEmpty
+    }
+
+    // Loads what OMP recorded of a provider, unless a recent load already has it.
+    func loadHistory(of provider: String) async {
+        guard !isShuttingDown, provider.lowercased() != ProviderRegistry.antigravityID else { return }
+        switch histories[provider] {
+        case .loading?: return
+        case .loaded(let history)? where Date().timeIntervalSince(history.loadedAt) < Self.historyLifetime: return
+        default: break
+        }
+        let last = histories[provider]?.history
+        histories[provider] = .loading(last: last)
+        do {
+            histories[provider] = .loaded(try await historyLoader(provider, CLIConfiguration(executablePath: executablePath)))
+        } catch {
+            histories[provider] = .failed(message: error.localizedDescription, last: last)
+        }
+    }
+
+    // Opens the account's sign-in in a terminal window. The account shows again after the next refresh.
+    func signIn(to provider: String) {
+        guard !isShuttingDown else { return }
+        signInError = nil
+        do {
+            let command = try SignInCommand(
+                provider: provider,
+                omp: CLIConfiguration(executablePath: executablePath),
+                antigravity: CLIConfiguration(executablePath: antigravityExecutablePath)
+            )
+            guard let command, signInOpener(command) else {
+                signInError = "The sign-in could not be opened in a terminal."
+                return
+            }
+        } catch {
+            signInError = error.localizedDescription
+        }
+    }
+
+    // Asks OMP which saved reset the account could use. Nothing is spent until `spendOfferedReset`.
+    func requestReset(for account: AccountDetail, of detail: ProviderDetail) async {
+        guard !isShuttingDown, resetStage == nil else { return }
+        let request = ResetRequest(account: account, of: detail)
+        resetStage = .looking(request)
+        let stage: ResetStage
+        do {
+            let logins = try await savedResetLoader(request.provider, CLIConfiguration(executablePath: executablePath))
+            guard let login = request.login(among: logins) else {
+                throw SavedResetError.refused("OMP does not say which login \(request.accountName) is, so Quotablet used nothing.")
+            }
+            stage = .offered(request, try login.offer.get())
+        } catch {
+            stage = .finished(request, message: error.localizedDescription, didReset: false)
+        }
+        // The user can leave while OMP looks.
+        if resetStage == .looking(request) { resetStage = stage }
+    }
+
+    // Spends the reset on offer. The stage moves on before the first await, so a second click finds nothing to spend.
+    func spendOfferedReset() async {
+        guard !isShuttingDown, case .offered(let request, let offer)? = resetStage else { return }
+        resetStage = .spending(request)
+        do {
+            try await resetSpender(offer.target, CLIConfiguration(executablePath: executablePath))
+            resetStage = .finished(request, message: "\(request.accountName) was reset.", didReset: true)
+        } catch SavedResetError.refused(let message) {
+            resetStage = .finished(request, message: message, didReset: false)
+        } catch {
+            // OMP may have spent it before the error, so the text makes no claim either way.
+            resetStage = .finished(request, message: "\(error.localizedDescription) Check the account before you try again.", didReset: false)
+        }
+        // A refresh already under way can have read the account before the reset, so it does not count.
+        if isRefreshing { await refresh() }
+        await refresh()
+    }
+
+    // Closes the reset card. A spend in progress stays, because it can no longer be called off.
+    func dismissReset() {
+        if case .spending? = resetStage { return }
+        resetStage = nil
     }
 
     func setCLIPath(_ path: String?) async {
@@ -355,6 +489,7 @@ final class UsageStore {
                 if !(await persistence.save(snapshot: snapshot)) {
                     persistenceWarning = true
                 }
+                await raiseAlerts(for: snapshot, now: now)
                 await startNewWeeks(in: snapshot, now: now)
             case .failure(let error):
                 guard error != .cancelled else { return }
@@ -410,8 +545,16 @@ final class UsageStore {
             if !(await persistence.save(snapshot: nextSnapshot)) {
                 persistenceWarning = true
             }
+            await raiseAlerts(for: nextSnapshot, now: now)
             await startNewWeeks(in: nextSnapshot, now: now)
         }
+    }
+
+    // The tracker sees every snapshot, whatever the choices, so turning a kind on never tells old news.
+    private func raiseAlerts(for snapshot: UsageSnapshot, now: Date) async {
+        let alerts = alertTracker.alerts(for: snapshot, now: now).filter { alertKinds.contains($0.kind) }
+        guard !alerts.isEmpty else { return }
+        await alertDelivery.deliver(alerts)
     }
 
     private func persistSettings() async {
@@ -419,7 +562,9 @@ final class UsageStore {
             executablePath: executablePath,
             antigravityExecutablePath: antigravityExecutablePath,
             hiddenMenuBarProviders: hiddenMenuBarProviders,
-            startsIdleWindows: startsIdleWindows
+            startsIdleWindows: startsIdleWindows,
+            menuBarStyle: menuBarStyle,
+            alertKinds: alertKinds
         )
         if !(await persistence.save(settings: settings)) {
             persistenceWarning = true
@@ -436,7 +581,7 @@ final class UsageStore {
             guard let detail = snapshot.providerDetail(of: usage.provider, now: now) else { continue }
             var rolledOver = false
             for account in detail.accounts {
-                let key = weekKey(provider: usage.provider, account: account)
+                let key = account.report.trackingKey
                 if account.startsNewWeek(after: weeklyResets[key]) {
                     rolledOver = true
                 }
@@ -457,17 +602,16 @@ final class UsageStore {
             guard let detail = snapshot.providerDetail(of: usage.provider, now: now) else { continue }
             for account in detail.accounts {
                 guard let reset = account.weeklyWindow?.resetsAt else { continue }
-                weeklyResets[weekKey(provider: usage.provider, account: account)] = reset
+                weeklyResets[account.report.trackingKey] = reset
             }
         }
     }
 
-    private func weekKey(provider: String, account: AccountDetail) -> String {
-        "\(provider)|\(account.report.stableSortComponents.joined(separator: "|"))"
-    }
-
     // Long enough for a cached report to settle after the hello; one hello per provider is enough for any week.
     private static let helloRetryInterval: TimeInterval = 30 * 60
+
+    // OMP records one reading an hour, so a history stays good for a while.
+    private static let historyLifetime: TimeInterval = 10 * 60
 
     private func reloadLogosIfChanged() {
         if logoLibrary.reloadIfChanged() {

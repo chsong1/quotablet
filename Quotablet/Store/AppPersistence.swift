@@ -8,33 +8,41 @@ struct PersistedSettings: Codable, Equatable, Sendable {
     var hiddenMenuBarProviders: Set<String>
     // Whether Quotablet sends a hello when a provider has a window OMP has not started yet.
     var startsIdleWindows: Bool
+    var menuBarStyle: MenuBarStyle
+    var alertKinds: Set<UsageAlertKind>
 
     init(
         executablePath: String?,
         antigravityExecutablePath: String? = nil,
         hiddenMenuBarProviders: Set<String> = [],
-        startsIdleWindows: Bool = false
+        startsIdleWindows: Bool = false,
+        menuBarStyle: MenuBarStyle = .full,
+        alertKinds: Set<UsageAlertKind> = []
     ) {
         self.executablePath = executablePath
         self.antigravityExecutablePath = antigravityExecutablePath
         self.hiddenMenuBarProviders = hiddenMenuBarProviders
         self.startsIdleWindows = startsIdleWindows
+        self.menuBarStyle = menuBarStyle
+        self.alertKinds = alertKinds
     }
 
     private enum CodingKeys: String, CodingKey {
-        case executablePath, antigravityExecutablePath, hiddenMenuBarProviders, startsIdleWindows
+        case executablePath, antigravityExecutablePath, hiddenMenuBarProviders, startsIdleWindows, menuBarStyle, alertKinds
     }
 
-    // Settings saved before providers could be hidden hide none, and one saved before idle windows could start starts none.
+    // Settings saved before a choice existed take its default, and so does a value this build cannot read.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         executablePath = try container.decodeIfPresent(String.self, forKey: .executablePath)
         antigravityExecutablePath = try container.decodeIfPresent(String.self, forKey: .antigravityExecutablePath)
         hiddenMenuBarProviders = Set((try? container.decodeIfPresent([String].self, forKey: .hiddenMenuBarProviders)) ?? [])
         startsIdleWindows = (try? container.decodeIfPresent(Bool.self, forKey: .startsIdleWindows)) ?? false
+        menuBarStyle = (try? container.decodeIfPresent(String.self, forKey: .menuBarStyle)).flatMap { $0 }.flatMap(MenuBarStyle.init) ?? .full
+        alertKinds = Set(((try? container.decodeIfPresent([String].self, forKey: .alertKinds)).flatMap { $0 } ?? []).compactMap(UsageAlertKind.init))
     }
 
-    // With nothing hidden and no hello asked for, both keys are left out, so the file stays as it was.
+    // A choice still at its default leaves its key out, so the file stays as it was.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(executablePath, forKey: .executablePath)
@@ -44,6 +52,12 @@ struct PersistedSettings: Codable, Equatable, Sendable {
         }
         if startsIdleWindows {
             try container.encode(true, forKey: .startsIdleWindows)
+        }
+        if menuBarStyle != .full {
+            try container.encode(menuBarStyle.rawValue, forKey: .menuBarStyle)
+        }
+        if !alertKinds.isEmpty {
+            try container.encode(alertKinds.map(\.rawValue).sorted(), forKey: .alertKinds)
         }
     }
 }

@@ -21,7 +21,7 @@ struct MenuBarLabel: View {
         if providers.isEmpty {
             Image(systemName: "gauge.with.dots.needle.33percent")
         } else {
-            Image(nsImage: ProviderMenuBarRenderer.image(for: providers, logos: store.logos))
+            Image(nsImage: ProviderMenuBarRenderer.image(for: providers, style: store.menuBarStyle, logos: store.logos))
                 .renderingMode(.original)
                 .id(colorScheme)
         }
@@ -33,6 +33,8 @@ struct UsagePanel: View {
         case omp
         case antigravity
     }
+
+    private static let size = CGSize(width: 420, height: 600)
 
     @Bindable var store: UsageStore
     @State private var choosingCLI: CLITarget?
@@ -52,7 +54,7 @@ struct UsagePanel: View {
 
     var body: some View {
         panel(now: store.presentationDate)
-        .frame(width: 420, height: 600)
+        .frame(width: Self.size.width, height: Self.size.height)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .background { quitShortcut }
         .onChange(of: store.snapshot?.revision) { _, _ in
@@ -98,8 +100,33 @@ struct UsagePanel: View {
             if let selectionError {
                 NoticeRow(text: selectionError, symbol: "info.circle", color: .secondary)
             }
+            if let signInError = store.signInError {
+                NoticeRow(text: signInError, symbol: "exclamationmark.triangle.fill", color: .orange)
+            }
+            if store.alertsAreBlocked {
+                NoticeRow(
+                    text: "macOS is not letting Quotablet show notifications.",
+                    symbol: "bell.slash.fill",
+                    color: .secondary,
+                    action: (label: "Open Settings", perform: openNotificationSettings)
+                )
+            }
             content(now: now)
         }
+        .disabled(store.resetStage != nil)
+        .accessibilityHidden(store.resetStage != nil)
+        .overlay {
+            if let stage = store.resetStage {
+                ResetCard(
+                    stage: stage,
+                    now: now,
+                    confirm: { Task { await store.spendOfferedReset() } },
+                    dismiss: { store.dismissReset() }
+                )
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: store.resetStage == nil)
         .background(.regularMaterial)
         .accessibilityIdentifier("quotablet.usage-panel")
     }
@@ -173,29 +200,55 @@ struct UsagePanel: View {
         }
     }
 
-    // The front page, with one provider's page over it while the route names that provider. The front page stays under the open page,
-    // so the emblem that opened grows out of its place and shrinks back into it.
+    // The front page with its answer over the flowers and the week under them, and one provider's page over it while the route names that provider.
+    // The front page stays under the open page, so the emblem that opened grows out of its place and shrinks back into it.
     private func pages(of snapshot: UsageSnapshot, now: Date) -> some View {
         let details = snapshot.providerDetails(now: now)
         let current = route.resolved(in: snapshot)
         let namespace: Namespace.ID? = reduceMotion ? nil : heroNamespace
+        let columns = EmblemGrid.columns(forProviderCount: details.count)
+        let schedule = ResetSchedule(details, now: now)
         return ZStack {
-            if let columns = EmblemGrid.columns(forProviderCount: details.count) {
-                ProviderEmblems(details: details, columns: columns, logos: store.logos, route: current, namespace: namespace, open: open)
-            } else {
-                ProviderList(providers: details.map(\.usage), logos: store.logos, route: current, namespace: namespace, open: open)
+            VStack(spacing: 0) {
+                AnswerBar(
+                    answer: ReadyAnswer(details, now: now),
+                    now: now,
+                    signedOut: details.filter { $0.usage.disconnectedCount > 0 }.map(\.usage.provider),
+                    signIn: store.signIn(to:)
+                )
+                .padding(.top, 14)
+                .frontPageOnly(current)
+                if let columns {
+                    ProviderEmblems(details: details, columns: columns, logos: store.logos, now: now, route: current, namespace: namespace, open: open)
+                        .padding(.top, 14)
+                        .padding(.bottom, 12)
+                } else {
+                    ProviderList(providers: details.map(\.usage), logos: store.logos, route: current, namespace: namespace, open: open)
+                }
+                // Three rows of flowers need the whole height, and so does the list.
+                if let columns, details.count <= columns * 2, !schedule.marks.isEmpty {
+                    ResetScheduleStrip(schedule: schedule, logos: store.logos, now: now, width: Self.size.width - 36)
+                        .padding(.bottom, 10)
+                        .frontPageOnly(current)
+                }
             }
-            if case .provider(let id) = current, let index = details.firstIndex(where: { $0.usage.provider == id }) {
+            if case .provider(let id) = current, let detail = details.first(where: { $0.usage.provider == id }) {
                 ProviderPage(
-                    detail: details[index],
-                    color: QuotaPalette.color(at: index),
+                    detail: detail,
+                    tone: ProviderTone.tone(for: id),
                     logos: store.logos,
                     now: now,
                     accountLabel: { accountLabel(for: $0.report, number: $0.number) },
                     showsAccountLabels: store.revealsIdentifiers,
-                    toggleAccountLabels: { store.setRevealsIdentifiers(!store.revealsIdentifiers) },
-                    namespace: namespace,
-                    back: close
+                    history: store.histories[id],
+                    actions: ProviderActions(
+                        back: close,
+                        toggleAccountLabels: { store.setRevealsIdentifiers(!store.revealsIdentifiers) },
+                        signIn: { store.signIn(to: id) },
+                        requestReset: { account in Task { await store.requestReset(for: account, of: detail) } },
+                        loadHistory: id.lowercased() == ProviderRegistry.antigravityID ? nil : { Task { await store.loadHistory(of: id) } }
+                    ),
+                    namespace: namespace
                 )
                 .transition(.opacity)
                 .zIndex(1)
@@ -247,8 +300,17 @@ struct UsagePanel: View {
                         Toggle(ProviderRegistry.displayName(for: usage.provider), isOn: showsInMenuBar(usage.provider))
                     }
                 }
+                Picker("Menu Bar Style", selection: menuBarStyle) {
+                    ForEach(MenuBarStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
             }
             Divider()
+            Menu("Notify Me When") {
+                ForEach(UsageAlertKind.allCases, id: \.self) { kind in
+                    Toggle(kind.title, isOn: notifies(of: kind))
+                }
+            }
             Toggle("Start each new week with a hello", isOn: startsIdleWindows)
                 .help("Send one short request through OMP when an account's weekly window has just reset and nothing has used it, so the new week's clock starts.")
             Button("Quit Quotablet", action: quit)
@@ -262,13 +324,27 @@ struct UsagePanel: View {
         .fixedSize()
         .frame(width: 30, height: 30)
         .accessibilityLabel("More")
-        .help("Choose OMP or Antigravity CLI, start idle windows, pick the providers in the menu bar, or quit Quotablet.")
+        .help("Choose OMP or Antigravity CLI, set up the menu bar and notifications, start new weeks, or quit Quotablet.")
     }
 
     private func showsInMenuBar(_ provider: String) -> Binding<Bool> {
         Binding(
             get: { !store.hiddenMenuBarProviders.contains(provider) },
             set: { shows in Task { await store.setShowsInMenuBar(shows, provider: provider) } }
+        )
+    }
+
+    private var menuBarStyle: Binding<MenuBarStyle> {
+        Binding(
+            get: { store.menuBarStyle },
+            set: { style in Task { await store.setMenuBarStyle(style) } }
+        )
+    }
+
+    private func notifies(of kind: UsageAlertKind) -> Binding<Bool> {
+        Binding(
+            get: { store.alertKinds.contains(kind) },
+            set: { isOn in Task { await store.setAlert(kind, isOn: isOn) } }
         )
     }
 
@@ -298,6 +374,11 @@ struct UsagePanel: View {
         selectionError = nil
     }
 
+    private func openNotificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func quit() {
         NSApplication.shared.terminate(nil)
     }
@@ -308,10 +389,20 @@ struct UsagePanel: View {
     }
 }
 
+private extension View {
+    // The parts of the front page around the flowers fade while a provider's page is over them.
+    func frontPageOnly(_ route: PanelRoute) -> some View {
+        opacity(route == .flower ? 1 : 0)
+            .allowsHitTesting(route == .flower)
+            .accessibilityHidden(route != .flower)
+    }
+}
+
 private struct NoticeRow: View {
     let text: String
     let symbol: String
     let color: Color
+    var action: (label: String, perform: () -> Void)?
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -324,10 +415,14 @@ private struct NoticeRow: View {
                 .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if let action {
+                Button(action.label, action: action.perform)
+                    .buttonStyle(QuietCapsuleStyle(height: 20, fontSize: 10.5))
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: action == nil ? .combine : .contain)
     }
 }
 

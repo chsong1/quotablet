@@ -374,14 +374,6 @@ struct UsageReport: Codable, Equatable, Identifiable, Sendable {
         quotas.filter(\.isProductUsage)
     }
 
-    var topUrgency: QuotaUrgency? {
-        limits.compactMap(\.urgency).min()
-    }
-
-    var accountStatus: AccountStatus {
-        AccountStatus(topUrgency: topUrgency)
-    }
-
     func isStale(at now: Date) -> Bool {
         UsageFreshness(origin: nil, fetchedAt: fetchedAt, refreshStatus: .idle).isStale(at: now)
     }
@@ -460,63 +452,82 @@ struct SelectedQuota: Equatable, Sendable {
 enum QuotaUrgency: Comparable, Sendable {
     case exhausted
     case nearLimit
-
-    var label: String {
-        switch self {
-        case .exhausted: "Exhausted"
-        case .nearLimit: "Near limit"
-        }
-    }
+    // OMP flags nothing yet, but at the pace so far the quota runs out well before its reset.
+    case runsOutEarly
 }
 
-// The status of an account or a window. An account takes the status of its most urgent quota, and one with nothing to flag is ok.
-enum AccountStatus: Comparable, Sendable {
+// The status of an account or a window. Declaration order is rank order, and one with nothing to flag is ok.
+enum AccountStatus: Comparable, CaseIterable, Sendable {
+    // Nothing is left to use until a reset.
     case exhausted
+    // A limit over part of the account ran out, such as one model family's, and the rest still works. A window has no parts, so it never takes this.
+    case partlyExhausted
     case nearLimit
+    case runsOutEarly
     case ok
 
     init(topUrgency: QuotaUrgency?) {
         switch topUrgency {
         case .exhausted?: self = .exhausted
         case .nearLimit?: self = .nearLimit
+        case .runsOutEarly?: self = .runsOutEarly
         case nil: self = .ok
+        }
+    }
+
+    // Nil when there is nothing to flag.
+    var label: String? {
+        switch self {
+        case .exhausted: "Exhausted"
+        case .partlyExhausted: "Partly exhausted"
+        case .nearLimit: "Near limit"
+        case .runsOutEarly: "Runs out early"
+        case .ok: nil
         }
     }
 }
 
 struct AttentionBadge: Equatable, Sendable {
-    let urgency: QuotaUrgency
+    let status: AccountStatus
     let count: Int
 }
 
-// How many of a provider's accounts need attention, by the urgency rules every quota already follows.
+// How many of a provider's accounts need attention, by the status each of them takes.
 struct ProviderAttention: Equatable, Sendable {
-    // Accounts with at least one exhausted quota.
+    // Accounts with nothing left to use.
     let exhaustedAccounts: Int
-    // Accounts whose most urgent quota is near limit.
     let nearLimitAccounts: Int
+    // Accounts that still work, except for a part that ran out.
+    var partlyExhaustedAccounts = 0
+    var earlyAccounts = 0
 
-    // Exhausted wins, because an account that ran out matters more than one that is close.
+    // Exhausted wins, because an account that ran out matters more than ones that still work. The others share one badge.
     var badge: AttentionBadge? {
-        if exhaustedAccounts > 0 { return AttentionBadge(urgency: .exhausted, count: exhaustedAccounts) }
-        if nearLimitAccounts > 0 { return AttentionBadge(urgency: .nearLimit, count: nearLimitAccounts) }
-        return nil
+        if exhaustedAccounts > 0 { return AttentionBadge(status: .exhausted, count: exhaustedAccounts) }
+        let rest = partlyExhaustedAccounts + nearLimitAccounts + earlyAccounts
+        guard rest > 0 else { return nil }
+        return AttentionBadge(status: partlyExhaustedAccounts > 0 ? .partlyExhausted : nearLimitAccounts > 0 ? .nearLimit : .runsOutEarly, count: rest)
     }
 
-    // For example "1 exhausted" and "2 near limit". Unlike the badge, speech keeps both counts.
+    // For example "1 exhausted" and "2 near limit". Unlike the badge, speech keeps every count.
     var spokenParts: [String] {
-        var parts: [String] = []
-        if exhaustedAccounts > 0 { parts.append("\(exhaustedAccounts) \(QuotaUrgency.exhausted.label.lowercased())") }
-        if nearLimitAccounts > 0 { parts.append("\(nearLimitAccounts) \(QuotaUrgency.nearLimit.label.lowercased())") }
-        return parts
+        [
+            (exhaustedAccounts, "exhausted"),
+            (partlyExhaustedAccounts, "partly exhausted"),
+            (nearLimitAccounts, "near limit"),
+            (earlyAccounts, "running out early")
+        ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
     }
 }
 
 extension ProviderAttention {
-    init(accountUrgencies: [QuotaUrgency?]) {
+    init(accountStatuses: [AccountStatus]) {
+        func count(_ status: AccountStatus) -> Int { accountStatuses.filter { $0 == status }.count }
         self.init(
-            exhaustedAccounts: accountUrgencies.filter { $0 == .exhausted }.count,
-            nearLimitAccounts: accountUrgencies.filter { $0 == .nearLimit }.count
+            exhaustedAccounts: count(.exhausted),
+            nearLimitAccounts: count(.nearLimit),
+            partlyExhaustedAccounts: count(.partlyExhausted),
+            earlyAccounts: count(.runsOutEarly)
         )
     }
 }
@@ -537,6 +548,8 @@ struct ProviderUsage: Equatable, Sendable {
     let disconnectedCount: Int
     // Signed-in accounts for which OMP returned no report.
     let noUsageDataCount: Int
+    // How many of the accounts can take a request now.
+    var readiness = AccountReadiness.none
 
     // What the sign-in badge counts.
     var problemCount: Int { disconnectedCount + noUsageDataCount }
@@ -737,9 +750,10 @@ extension UsageSnapshot {
                     measured: measured,
                     usedFraction: Self.combinedUsedFraction(of: measured.compactMap(\.quota.amount)),
                     isStale: !measured.isEmpty && measured.allSatisfy { $0.report.isStale(at: now) },
-                    attention: ProviderAttention(accountUrgencies: accounts.map(\.topUrgency)),
+                    attention: ProviderAttention(accountStatuses: accounts.map { $0.status(at: now) }),
                     disconnectedCount: problems.filter { $0.kind == .disconnected }.count,
-                    noUsageDataCount: problems.filter { $0.kind == .noUsageData }.count
+                    noUsageDataCount: problems.filter { $0.kind == .noUsageData }.count,
+                    readiness: AccountReadiness(accounts.map(\.availability))
                 )
             }
             .sorted { ProviderRegistry.ranksBefore($0.provider, $1.provider) }
@@ -821,6 +835,8 @@ struct WindowEntry: Equatable, Sendable {
     let resetsAt: Date?
     // What the quota has used in dollars, when it counts money. Nil for a quota that is only a share. The amount stands beside the share and is never added to it.
     var money: MoneyUsage?
+    // How the use compares with the time passed in the window. Nil when the window has no known length or no reset time.
+    var pace: UsagePace?
 }
 
 // What a quota in US dollars has used and may use. A budget in dollars and a share of a pool are different quantities, so a page shows both
@@ -889,7 +905,18 @@ extension WindowEntry {
         case .passed: parts.append("reset passed, recheck")
         case .unknown: break
         }
+        if let shortage = shortageText(now: now) { parts.append(shortage.spoken) }
         return parts.joined(separator: ", ")
+    }
+
+    // For example "runs out in 1d 6h, 3d 4h early". Nil when the quota lasts until its reset at the pace so far, or ran out already.
+    func shortageText(now: Date) -> (compact: String, spoken: String)? {
+        guard urgency != .exhausted, let pace, let runsOutAt = pace.runsOutAt, let shortfall = pace.shortfall else { return nil }
+        let early = UsageFormatting.span(shortfall)
+        guard case .remaining(let compact, let spoken) = UsageFormatting.countdown(to: runsOutAt, now: now) else {
+            return ("runs out \(early.compact) early", "runs out \(early.spoken) before the reset at this pace")
+        }
+        return ("runs out in \(compact), \(early.compact) early", "runs out in \(spoken) at this pace, \(early.spoken) before the reset")
     }
 }
 
@@ -901,13 +928,14 @@ struct AccountDetail: Equatable, Sendable {
     // The used share of the one quota the provider's figure counts for this account, so the account's petal and the provider's petal agree.
     // Nil when the account is not measured.
     let capacityFraction: Double?
+    // When that quota resets, and how its use compares with the time passed.
+    let capacityResetsAt: Date?
+    let capacityPace: UsagePace?
     let isStale: Bool
+    let status: AccountStatus
     let windows: [WindowEntry]
     // What the account's products have used of the shared pool, as OMP reports it, in report order. Empty for an account that reports none.
     let productUsage: [ProductUsageEntry]
-
-    var urgency: QuotaUrgency? { report.topUrgency }
-    var status: AccountStatus { report.accountStatus }
 
     // The account's weekly window, when OMP reports one. Its reset time moves forward when a new week begins.
     var weeklyWindow: WindowEntry? {
@@ -931,6 +959,12 @@ struct AccountDetail: Equatable, Sendable {
 
     // Credits that reset a quota, as the account's capsule counts them. Nil when OMP reports none.
     var resetCredits: ResetCredits? { report.resetCredits.flatMap { $0.available > 0 ? $0 : nil } }
+
+    // Whether to offer one of them. An account that still works would waste it, and OMP says when none can be used now.
+    var canUseReset: Bool {
+        guard status == .exhausted, let resetCredits else { return false }
+        return (resetCredits.redeemable ?? resetCredits.available) > 0
+    }
 
     // For example "2 reset credits available", plus what can be spent now and when the soonest expires when OMP says.
     func resetCreditsPhrase(now: Date) -> String? {
@@ -962,16 +996,26 @@ struct AccountDetail: Equatable, Sendable {
     // The used share of the window closest to running out. Nil when no window has a figure.
     var mostUsedFraction: Double? { windows.compactMap(\.usedFraction).max() }
 
-    // When the last exhausted window resets, because the account stays blocked until all of them clear.
-    // Nil when nothing is exhausted or one exhausted window has no reset time.
+    // When an exhausted account has room again. Nil when it has room now, and when OMP does not say.
     var clearsAt: Date? {
-        let exhausted = windows.filter { $0.urgency == .exhausted }
-        let resets = exhausted.compactMap(\.resetsAt)
-        guard !exhausted.isEmpty, resets.count == exhausted.count else { return nil }
-        return resets.max()
+        guard case .out(let backAt) = report.availability else { return nil }
+        return backAt
     }
 
-    // An account with an exhausted quota leads, and the one that clears first comes first. Near-limit accounts follow, then the rest,
+    // The window that would leave the account waiting longest at the pace so far. Nil when every window lasts.
+    var shortage: WindowEntry? {
+        windows
+            .filter { $0.urgency != .exhausted && $0.pace?.runsOutAt != nil }
+            .max { ($0.pace?.shortfall ?? 0) < ($1.pace?.shortfall ?? 0) }
+    }
+
+    // For example "7d runs out in 1d 6h, 3d 4h early". An exhausted account says when it comes back and not what else would run out.
+    func shortageText(now: Date) -> String? {
+        guard status != .exhausted, let shortage, let text = shortage.shortageText(now: now) else { return nil }
+        return "\(shortage.name.short) \(text.compact)"
+    }
+
+    // An exhausted account leads, and the one that clears first comes first. Partly exhausted, near-limit and early accounts follow, then the rest,
     // each by most used. The account number breaks ties.
     static func ranksBefore(_ left: AccountDetail, _ right: AccountDetail) -> Bool {
         if left.status != right.status { return left.status < right.status }
@@ -994,11 +1038,11 @@ struct AccountDetail: Equatable, Sendable {
     func accessibilityLabel(accountLabel: String, now: Date, company: AccountCompany? = nil) -> String {
         var parts = [accountLabel]
         if let company { parts.append(company.spokenBadge(number: number)) }
-        if let urgency { parts.append(urgency.label.lowercased()) }
+        if let label = status.label { parts.append(label.lowercased()) }
         if !windows.isEmpty {
-            let leading = windows.filter { $0.urgency == .exhausted } + windows.filter { $0.urgency == .nearLimit }
-            let rest = windows.filter { $0.urgency == nil }
-            parts.append((leading + rest).map { $0.spokenSummary(now: now) }.joined(separator: "; "))
+            let urgencies: [QuotaUrgency?] = [.exhausted, .nearLimit, .runsOutEarly, nil]
+            let ranked = urgencies.flatMap { urgency in windows.filter { $0.urgency == urgency } }
+            parts.append(ranked.map { $0.spokenSummary(now: now) }.joined(separator: "; "))
         }
         if !productUsage.isEmpty {
             parts.append("product usage reported by OMP: \(productUsage.map(\.phrase).joined(separator: "; "))")
@@ -1058,13 +1102,21 @@ struct ProviderDetail: Equatable, Sendable {
 
     var hasStaleAccount: Bool { accounts.contains(where: \.isStale) }
 
-    // The used share of the account closest to its limit, which the emblem shows under the provider's name. Nil when no account is measured.
-    var peakFraction: Double? { accounts.compactMap(\.capacityFraction).max() }
+    // The provider's summary, then what the line under its name says, so the emblem speaks what it shows.
+    func emblemAccessibilityLabel(now: Date) -> String {
+        ([usage.petalAccessibilityLabel] + [ProviderOutlook(self, now: now)?.spoken(now: now)].compactMap { $0 }).joined(separator: ", ")
+    }
 
-    // The provider's summary, then the busiest account's share when several accounts stand behind the figure, so the emblem says what it shows.
-    var emblemAccessibilityLabel: String {
-        guard accounts.count > 1, let peakFraction else { return usage.petalAccessibilityLabel }
-        return "\(usage.petalAccessibilityLabel), busiest account \(UsageFormatting.usedPercent(peakFraction)) used"
+    // For example "Claude 3", or "Grok" for a provider with one account, which needs no number.
+    func name(of account: AccountDetail) -> String {
+        name(ofAccounts: [account.number])
+    }
+
+    // For example "Claude 1 and 3" or "Claude 1, 3 and 4".
+    func name(ofAccounts numbers: [Int]) -> String {
+        let provider = ProviderRegistry.displayName(for: usage.provider)
+        guard accounts.count > 1, !numbers.isEmpty else { return provider }
+        return "\(provider) \(UsageFormatting.list(numbers.map(String.init)))"
     }
 }
 
@@ -1085,28 +1137,33 @@ extension UsageSnapshot {
             .filter { $0.provider == usage.provider }
             .enumerated()
             .map { offset, report in
-                AccountDetail(
+                let main = capacity[report.id]
+                return AccountDetail(
                     report: report,
                     number: offset + 1,
-                    capacityFraction: capacity[report.id]?.amount?.progress,
+                    capacityFraction: main?.amount?.progress,
+                    capacityResetsAt: main?.resetsAt,
+                    capacityPace: main.flatMap { report.pace(of: $0, at: now) },
                     isStale: report.isStale(at: now),
-                    windows: Self.windowEntries(of: report),
+                    status: report.status(at: now),
+                    windows: Self.windowEntries(of: report, now: now),
                     productUsage: report.productUsage.map { ProductUsageEntry(name: $0.productName, usedFraction: $0.amount?.progress) }
                 )
             }
         return ProviderDetail(usage: usage, accounts: accounts, problems: problemDetails(of: usage.provider))
     }
 
-    private static func windowEntries(of report: UsageReport) -> [WindowEntry] {
+    private static func windowEntries(of report: UsageReport, now: Date) -> [WindowEntry] {
         let limits = report.limits
         let names = UsageFormatting.windowNames(for: limits, provider: report.provider)
         return zip(limits, names).map { quota, name in
             WindowEntry(
                 name: quota.isSharedPool ? UsageFormatting.sharedPoolName(of: quota) : name,
                 usedFraction: quota.usedShare,
-                urgency: quota.urgency,
+                urgency: report.urgency(of: quota, at: now),
                 resetsAt: quota.resetsAt,
-                money: MoneyUsage(quota.amount)
+                money: MoneyUsage(quota.amount),
+                pace: report.pace(of: quota, at: now)
             )
         }
     }
@@ -1202,6 +1259,13 @@ enum ResetCountdown: Equatable, Sendable {
 }
 
 enum UsageFormatting {
+    // The panel is in English, so its day names are too. Hours follow the user's region.
+    static let locale: Locale = {
+        var components = Locale.Components(locale: .current)
+        components.languageComponents = Locale.Language.Components(languageCode: .english)
+        return Locale(components: components)
+    }()
+
     static func accountAlias(_ number: Int) -> String {
         "Account \(number)"
     }
@@ -1384,6 +1448,20 @@ enum UsageFormatting {
         return words.isEmpty ? nil : words.joined(separator: " ")
     }
 
+    // Words that name a limit without saying what it covers, such as "Monthly allowance" or "Primary window".
+    private static let limitWords: Set<String> = ["allowance", "limit", "primary", "quota", "secondary", "session", "window"]
+
+    // What a quota limits. A Claude or Codex window covers the whole account unless it is scoped, and so does Grok's shared pool. For every other
+    // quota the label tells: one that names nothing besides the provider and the window covers the account, and one that names more covers that part.
+    static func coverage(of quota: UsageQuota, provider: String) -> QuotaCoverage {
+        if quota.isSharedPool { return .account }
+        if let detail = quota.scopeDetail { return .part(detail) }
+        if quota.isScoped { return .part(quota.scope?.tier ?? quota.label) }
+        if ["anthropic", "openai-codex"].contains(provider.lowercased()), quota.window?.durationMilliseconds != nil { return .account }
+        let words = (distinctName(of: quota, provider: provider) ?? "").split(separator: " ").filter { !limitWords.contains($0.lowercased()) }
+        return words.isEmpty ? .account : .part(words.joined(separator: " "))
+    }
+
     // Whole digits and a percent sign. An en dash stands for a share that is unknown.
     static func usedPercent(_ fraction: Double?) -> String {
         guard let fraction, fraction.isFinite else { return "–" }
@@ -1395,17 +1473,33 @@ enum UsageFormatting {
         let interval = resetsAt.timeIntervalSince(now)
         guard interval > 0 else { return .passed }
         guard interval.isFinite, interval < Double(Int.max) else { return .unknown }
+        let span = span(interval)
+        return .remaining(compact: span.compact, spoken: span.spoken)
+    }
 
-        let minutes = Int(interval / 60)
+    // A length of time in its two largest units, printed such as "3d 4h" and spoken such as "3 days 4 hours". Never less than a minute.
+    static func span(_ seconds: TimeInterval) -> (compact: String, spoken: String) {
+        let minutes = Int(min(max(seconds, 0), 1e12) / 60)
         if minutes < 60 {
             let shown = max(1, minutes)
-            return .remaining(compact: "\(shown)m", spoken: spokenSpan((shown, "minute")))
+            return ("\(shown)m", spokenSpan((shown, "minute")))
         }
         let hours = minutes / 60
         if hours < 24 {
-            return .remaining(compact: "\(hours)h \(minutes % 60)m", spoken: spokenSpan((hours, "hour"), (minutes % 60, "minute")))
+            return ("\(hours)h \(minutes % 60)m", spokenSpan((hours, "hour"), (minutes % 60, "minute")))
         }
-        return .remaining(compact: "\(hours / 24)d \(hours % 24)h", spoken: spokenSpan((hours / 24, "day"), (hours % 24, "hour")))
+        return ("\(hours / 24)d \(hours % 24)h", spokenSpan((hours / 24, "day"), (hours % 24, "hour")))
+    }
+
+    // For example "5h", "5h and 7d", or "1, 3 and 4".
+    static func list(_ items: [String]) -> String {
+        guard items.count > 1, let last = items.last else { return items.first ?? "" }
+        return "\(items.dropLast().joined(separator: ", ")) and \(last)"
+    }
+
+    // Only the largest unit, such as "3d", where there is no room for two.
+    static func roughSpan(_ seconds: TimeInterval) -> String {
+        String(span(seconds).compact.prefix { $0 != " " })
     }
 
     // For example "3 days 23 hours". A part that is zero is left out, so exactly one hour reads "1 hour".

@@ -37,7 +37,7 @@ struct AntigravityClient: Sendable {
     private static let maximumOutputBytes = 16 * 1024 * 1024
 
     func fetch(configuration: CLIConfiguration) async throws -> UsageSnapshot {
-        let executable = try resolveExecutable(configuration: configuration)
+        let executable = try executableURL(configuration: configuration)
         let environment = configuration.processEnvironment(for: executable)
         let invocation = CLIProcessInvocation(
             queueLabel: "com.quotablet.agy-process",
@@ -151,7 +151,7 @@ struct AntigravityClient: Sendable {
         return UsageSnapshot(generatedAt: receivedAt, receivedAt: receivedAt, reportDrafts: [report])
     }
 
-    private func resolveExecutable(configuration: CLIConfiguration) throws -> URL {
+    func executableURL(configuration: CLIConfiguration) throws -> URL {
         if let configuredPath = configuration.executablePath {
             let expandedPath = CLIConfiguration.expandingHome(in: configuredPath, home: configuration.homeDirectory)
             guard FileManager.default.isExecutableFile(atPath: expandedPath) else {

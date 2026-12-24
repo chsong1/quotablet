@@ -392,7 +392,8 @@ final class OMPClientTests: XCTestCase {
         XCTAssertEqual(detail.accounts[0].report.emailDomain, "gmail.com")
         XCTAssertEqual(detail.accounts[0].windows.map(\.name.short), ["4 Hydrogen", "4 Neon"])
         XCTAssertEqual(detail.accounts[0].windows.map(\.name.spoken), ["Gemini 4 Hydrogen", "Gemini 4 Neon"])
-        XCTAssertEqual(detail.accounts[0].urgency, .exhausted)
+        // Hydrogen ran out, and Neon has an allowance of its own.
+        XCTAssertEqual(detail.accounts[0].status, .partlyExhausted)
         XCTAssertEqual(detail.problems.count, 1)
         XCTAssertEqual(detail.problems[0].problem.reason, "Token has been expired or revoked.")
     }
