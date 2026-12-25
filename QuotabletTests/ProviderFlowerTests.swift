@@ -51,16 +51,37 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(try stale(afterSeconds: 900), [true, true, true, true, true])
     }
 
+    func testTheLinesOfAStaleFillEndAtItsFrame() {
+        for frame in [CGRect(x: 0, y: 0, width: 172, height: 172), CGRect(x: 10, y: 20, width: 24, height: 90)] {
+            let bounds = Hatching().path(in: frame).boundingRect
+
+            XCTAssertTrue(frame.insetBy(dx: -0.01, dy: -0.01).contains(bounds), "\(bounds)")
+            XCTAssertGreaterThan(bounds.width, frame.width - 4)
+            XCTAssertGreaterThan(bounds.height, frame.height - 4)
+        }
+    }
+
     func testAnEmblemSpeaksItsSummaryThenTheLineUnderItsName() {
         let labels = RealisticFixture.snapshot().providerDetails(now: RealisticFixture.fetchedAt)
             .map { $0.emblemAccessibilityLabel(now: RealisticFixture.fetchedAt) }
 
         XCTAssertEqual(labels, [
-            "Claude 79% used across 5 accounts, 5 exhausted",
+            "Claude 79% used across 5 accounts, 5 out",
             "Codex 94% used across 3 accounts",
             "Grok 1% used, 1 account",
-            "Cursor 100% used, 1 account, 1 exhausted"
+            "Cursor 100% used, 1 account, out"
         ])
+    }
+
+    func testAnEmblemWhoseFiguresAreAllOldSaysSoAndOneWithoutAnyKeepsTheRest() throws {
+        func label(unmeasured: Int = 0, afterSeconds: TimeInterval = 0) throws -> String {
+            let now = RealisticFixture.fetchedAt.addingTimeInterval(afterSeconds)
+            return try XCTUnwrap(RealisticFixture.snapshot(unmeasuredClaudeAccounts: unmeasured).providerDetails(now: now).first).emblemAccessibilityLabel(now: now)
+        }
+
+        XCTAssertEqual(try label(afterSeconds: 900), "Claude 79% used across 5 accounts, 5 out, stale")
+        XCTAssertEqual(try label(unmeasured: 1), "Claude 74% used across 4 of 5 accounts, 4 out")
+        XCTAssertEqual(try label(unmeasured: 5), "Claude usage unknown across 5 accounts")
     }
 
     func testAnAccountPetalCarriesItsNumberItsCapacityFillAndItsOwnStatus() throws {
@@ -73,62 +94,75 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertEqual(petals.map(\.status), [AccountStatus](repeating: .exhausted, count: 5))
     }
 
-    func testAListRowAndAPetalSayHowManyAccountsEachFigureCovers() {
+    func testAPetalMarksItsPaceUnlessItsBadgeWouldCoverAPartOfTheMark() throws {
+        let now = RealisticFixture.fetchedAt
+        // A week that is this far along, on a petal 37 pt long as in a flower 104 pt across.
+        func tip(elapsed: Double, status: UsageLimitStatus = .available, used: Double = 5) throws -> CGFloat? {
+            let week = Fixture.quota(
+                "anthropic", "anthropic:7d", "Claude 7 Day", used: used, window: ("7 Day", 168), resetsAt: now.addingTimeInterval((1 - elapsed) * 604_800),
+                status: status
+            )
+            let snapshot = UsageSnapshot(generatedAt: now, reportDrafts: [Fixture.report("anthropic", "a", fetchedAt: now, [week])])
+            let petal = Petal(try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: now)?.accounts.first))
+            return petal.paceTip(length: 37, dropDiameter: 3)
+        }
+
+        XCTAssertEqual(try XCTUnwrap(tip(elapsed: 0.25)), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(tip(elapsed: 0.81)), 0.9, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(tip(elapsed: 0.25, status: .nearLimit)), 0.5, accuracy: 1e-6)
+        XCTAssertNil(try tip(elapsed: 0.81, status: .nearLimit))
+        XCTAssertNil(try tip(elapsed: 0.25, status: .exhausted, used: 100))
+    }
+
+    @MainActor
+    func testOnlyAnAccountThatMustSignInDrawsARedMark() throws {
+        func redPixels(disconnected: Int, noUsageData: Int) throws -> Int {
+            let problems = Array(repeating: RealisticFixture.problem(.disconnected), count: disconnected)
+                + Array(repeating: RealisticFixture.problem(.noUsageData), count: noUsageData)
+            let usage = try XCTUnwrap(providers(accountProblems: problems).first)
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: ProblemBadge(usage: usage).padding(4)).cgImage))
+            var count = 0
+            for x in 0..<bitmap.pixelsWide {
+                for y in 0..<bitmap.pixelsHigh {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.5 else { continue }
+                    if color.redComponent > color.greenComponent + 0.2, color.redComponent > color.blueComponent + 0.2 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        XCTAssertGreaterThan(try redPixels(disconnected: 1, noUsageData: 0), 10)
+        XCTAssertGreaterThan(try redPixels(disconnected: 1, noUsageData: 2), 10)
+        XCTAssertEqual(try redPixels(disconnected: 0, noUsageData: 2), 0)
+    }
+
+    func testEachFigureSaysHowManyAccountsItCovers() {
         XCTAssertEqual(providers().map(\.accountsPhrase), ["5 accounts", "3 accounts", "1 account", "1 account"])
         XCTAssertEqual(providers(unmeasuredClaudeAccounts: 1).map(\.accountsPhrase), ["4 of 5 accounts", "3 accounts", "1 account", "1 account"])
         XCTAssertEqual(providers(unmeasuredClaudeAccounts: 5).first?.accountsPhrase, "5 accounts")
     }
 
-    func testThePillReadsTheUsedShareOrUnknown() {
+    func testAPageHasAUsedShareOnlyWhenAnAccountReportsOne() {
         XCTAssertEqual(providers().map(\.usedText), ["79% used", "94% used", "1% used", "100% used"])
         XCTAssertEqual(providers(unmeasuredClaudeAccounts: 1).first?.usedText, "74% used")
-        XCTAssertEqual(providers(unmeasuredClaudeAccounts: 5).first?.usedText, "Unknown")
+        XCTAssertNil(providers(unmeasuredClaudeAccounts: 5).first?.usedText)
     }
 
-    func testEachPetalSpeaksItsProvidersSummaryThenWhatNeedsAttentionThenStale() {
-        XCTAssertEqual(providers().map(\.petalAccessibilityLabel), [
-            "Claude 79% used across 5 accounts, 5 exhausted",
-            "Codex 94% used across 3 accounts",
-            "Grok 1% used, 1 account",
-            "Cursor 100% used, 1 account, 1 exhausted"
-        ])
-        XCTAssertEqual(providers(afterSeconds: 900).map(\.petalAccessibilityLabel), [
-            "Claude 79% used across 5 accounts, 5 exhausted, stale",
-            "Codex 94% used across 3 accounts, stale",
-            "Grok 1% used, 1 account, stale",
-            "Cursor 100% used, 1 account, 1 exhausted, stale"
-        ])
-        XCTAssertEqual(providers(unmeasuredClaudeAccounts: 1).first?.petalAccessibilityLabel, "Claude 74% used across 4 of 5 accounts, 4 exhausted")
-        XCTAssertEqual(providers(unmeasuredClaudeAccounts: 5).first?.petalAccessibilityLabel, "Claude usage unknown across 5 accounts")
-    }
-
-    func testAPetalSpeaksEveryAttentionCount() {
-        func label(exhausted: Int, nearLimit: Int, partly: Int = 0, early: Int = 0) -> String {
-            ProviderUsage(
-                provider: "anthropic",
-                accountCount: 5,
-                measured: [],
-                usedFraction: 0.68,
-                isStale: false,
-                attention: ProviderAttention(exhaustedAccounts: exhausted, nearLimitAccounts: nearLimit, partlyExhaustedAccounts: partly, earlyAccounts: early),
-                disconnectedCount: 0,
-                noUsageDataCount: 0
-            ).petalAccessibilityLabel
+    func testSpeechKeepsEveryAttentionCount() {
+        func parts(exhausted: Int, nearLimit: Int, partly: Int = 0, early: Int = 0) -> [String] {
+            ProviderAttention(exhaustedAccounts: exhausted, nearLimitAccounts: nearLimit, partlyExhaustedAccounts: partly, earlyAccounts: early).spokenParts
         }
 
-        XCTAssertEqual(label(exhausted: 0, nearLimit: 1), "Claude 68% used across 5 accounts, 1 near limit")
-        XCTAssertEqual(label(exhausted: 1, nearLimit: 2), "Claude 68% used across 5 accounts, 1 exhausted, 2 near limit")
-        XCTAssertEqual(
-            label(exhausted: 1, nearLimit: 1, partly: 1, early: 2),
-            "Claude 68% used across 5 accounts, 1 exhausted, 1 partly exhausted, 1 near limit, 2 running out early"
-        )
-        XCTAssertEqual(label(exhausted: 0, nearLimit: 0), "Claude 68% used across 5 accounts")
+        XCTAssertEqual(parts(exhausted: 0, nearLimit: 1), ["1 near limit"])
+        XCTAssertEqual(parts(exhausted: 1, nearLimit: 2), ["1 out", "2 near limit"])
+        XCTAssertEqual(parts(exhausted: 1, nearLimit: 1, partly: 1, early: 2), ["1 out", "1 partly out", "1 near limit", "2 running out early"])
+        XCTAssertEqual(parts(exhausted: 0, nearLimit: 0), [])
     }
 
-    func testTheMenuBarItemSpeaksEveryProvidersSummaryInOneSentence() {
+    func testTheMenuBarItemSpeaksEveryProvidersSentenceInOne() {
         XCTAssertEqual(
-            providers().spokenSummary,
-            "Claude 79% used across 5 accounts; Codex 94% used across 3 accounts; Grok 1% used, 1 account; Cursor 100% used, 1 account"
+            providers().menuBarSentence(now: RealisticFixture.fetchedAt),
+            "Claude 79% used across 5 accounts, all out; Codex 94% used across 3 accounts; Grok 1% used, 1 account; Cursor 100% used, 1 account, out"
         )
     }
 
@@ -146,7 +180,7 @@ final class ProviderFlowerTests: XCTestCase {
         XCTAssertNil(petals[0].usedFraction)
         XCTAssertEqual(petals[0].status, .ok)
         XCTAssertEqual(detail.usage.problemCount, 5)
-        XCTAssertEqual(detail.usage.usedText, "—")
+        XCTAssertNil(detail.usage.usedText)
         XCTAssertEqual(detail.emblemAccessibilityLabel(now: RealisticFixture.fetchedAt), "Claude, 5 accounts need sign-in")
     }
 
@@ -189,31 +223,17 @@ final class ProviderFlowerTests: XCTestCase {
         )
     }
 
-    func testThePetalTheMenuBarItemAndTheProviderPageShareOneProblemWording() throws {
+    func testTheEmblemTheMenuBarItemAndTheProviderPageShareOneProblemWording() throws {
+        let now = RealisticFixture.fetchedAt
         let problems = Array(repeating: RealisticFixture.problem(), count: 5)
-        let usage = providers(accountProblems: problems)
-        let detail = try XCTUnwrap(RealisticFixture.snapshot(accountProblems: problems).providerDetail(of: "anthropic", now: RealisticFixture.fetchedAt))
+        let detail = try XCTUnwrap(RealisticFixture.snapshot(accountProblems: problems).providerDetail(of: "anthropic", now: now))
+        let status = CollectionStatus.snapshot(.live, dataDate: now, refresh: .idle)
+        let summary = "Claude 79% used across 5 accounts, 5 accounts need sign-in"
 
-        XCTAssertEqual(usage.first?.petalAccessibilityLabel, "Claude 79% used across 5 accounts, 5 accounts need sign-in, 5 exhausted")
-        XCTAssertEqual(
-            usage.spokenSummary,
-            "Claude 79% used across 5 accounts, 5 accounts need sign-in; Codex 94% used across 3 accounts; Grok 1% used, 1 account; Cursor 100% used, 1 account"
-        )
-        XCTAssertEqual(detail.usage.spokenSummary, "Claude 79% used across 5 accounts, 5 accounts need sign-in")
-    }
-
-    func testAListRowSaysItsAccountsThenItsProblemsOrOnlyTheProblemsWhenNoAccountHasAReport() throws {
-        let withReports = providers(unmeasuredClaudeAccounts: 1, accountProblems: [RealisticFixture.problem()])
-        let onlyProblems = try XCTUnwrap(
-            UsageSnapshot(
-                generatedAt: RealisticFixture.fetchedAt,
-                reportDrafts: [],
-                accountProblems: [RealisticFixture.problem(), RealisticFixture.problem(), RealisticFixture.problem(.noUsageData)]
-            ).providerUsage(now: RealisticFixture.fetchedAt).first
-        )
-
-        XCTAssertEqual(withReports.map(\.accountsLine), ["4 of 5 accounts, 1 account needs sign-in", "3 accounts", "1 account", "1 account"])
-        XCTAssertEqual(onlyProblems.accountsLine, "2 accounts need sign-in, 1 account without usage data")
+        XCTAssertEqual(detail.usage.spokenSummary, summary)
+        XCTAssertEqual(detail.emblemAccessibilityLabel(now: now), "\(summary), 5 out")
+        XCTAssertEqual(detail.usage.menuBarSentence(now: now), "\(summary), all out")
+        XCTAssertEqual(detail.usage.pageLine(status, now: now).spoken, "\(summary), no account ready, updated just now")
     }
 
     func testALogoKeepsItsHeightAndShrinksOnlyWhenItIsWiderThanTheLimit() {
@@ -282,37 +302,147 @@ final class ProviderToneTests: XCTestCase {
         }
     }
 
-    // Three to one is the limit WCAG sets for large text, which a chip's digits and a petal's figure are.
+    // A figure is small enough for WCAG's limit of text. A chip's digits are heavy and few, and take the limit of large text.
     @MainActor
-    func testInksReadAtThreeToOneOnEveryToneInBothAppearances() throws {
-        func over(_ ink: Color, _ fill: ColorProbe.RGB) throws -> ColorProbe.RGB {
-            let ink = try XCTUnwrap(NSColor(ink).usingColorSpace(.sRGB))
-            let alpha = Double(ink.alphaComponent)
-            return ColorProbe.RGB(
-                red: Double(ink.redComponent) * alpha + fill.red * (1 - alpha),
-                green: Double(ink.greenComponent) * alpha + fill.green * (1 - alpha),
-                blue: Double(ink.blueComponent) * alpha + fill.blue * (1 - alpha)
-            )
-        }
-
+    func testInksReadOnEveryToneInBothAppearances() throws {
         for (scheme, appearance) in [(ColorScheme.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
             for (name, tone) in tones {
                 let solid = try ColorProbe.resolve(NSColor(tone.solid), in: appearance)
-                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(try over(PetalLook.inkOnColor, solid), solid), 3, "chip of \(name) in \(appearance.rawValue)")
+                let digits = try ColorProbe.lay(NSColor(PetalLook.inkOnColor), over: solid, in: appearance)
+                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(digits, solid), 3, "chip of \(name) in \(appearance.rawValue)")
                 // The figure sits past the petal's middle, so it lies over the last two shades and never over the deep base alone.
                 for shade in PetalLook.shades(of: tone, scheme: scheme, carriesFigure: true).suffix(scheme == .dark ? 1 : 2) {
                     let fill = try ColorProbe.resolve(NSColor(shade), in: appearance)
-                    let figure = try over(PetalLook.figureInk(scheme), fill)
-                    XCTAssertGreaterThanOrEqual(ColorProbe.contrast(figure, fill), 3, "petal of \(name) in \(appearance.rawValue)")
+                    let figure = try ColorProbe.lay(NSColor(PetalLook.figureInk(scheme)), over: fill, in: appearance)
+                    XCTAssertGreaterThanOrEqual(ColorProbe.contrast(figure, fill), 4.5, "petal of \(name) in \(appearance.rawValue)")
                 }
             }
         }
     }
 }
 
+// How a petal shows its level. WCAG asks for 3:1 where a shape carries the meaning. The colors are the panel's own in each appearance.
+final class PetalLookTests: XCTestCase {
+    private var tones: [ProviderTone] { Array(ProviderTone.known.values) + ProviderTone.others }
+    private let panels = [
+        (ColorScheme.light, NSAppearance.Name.aqua, ColorProbe.RGB(bytes: 229, 229, 229)), (.dark, .darkAqua, ColorProbe.RGB(bytes: 34, 34, 34)),
+    ]
+
+    @MainActor
+    func testTheEndOfAFillStandsOutFromTheEmptyPartOfItsPetal() throws {
+        for (scheme, appearance, panel) in panels {
+            for tone in tones {
+                let track = try ColorProbe.lay(NSColor(PetalLook.track(of: tone, scheme: scheme)), over: panel, in: appearance)
+                for carriesFigure in [false, true] {
+                    let shade = try XCTUnwrap(PetalLook.shades(of: tone, scheme: scheme, carriesFigure: carriesFigure).last)
+                    let fill = try ColorProbe.resolve(NSColor(shade), in: appearance)
+                    let rim = try ColorProbe.lay(NSColor(PetalLook.rim(of: tone, scheme: scheme)), over: fill, in: appearance)
+                    XCTAssertGreaterThanOrEqual(ColorProbe.contrast(rim, track), 3, "\(tone) in \(appearance.rawValue)")
+                    // The fill itself has to be told from the empty part too, but on a light panel only its edge can reach 3:1.
+                    XCTAssertGreaterThanOrEqual(ColorProbe.contrast(fill, track), scheme == .dark ? 2.5 : 1.35, "\(tone) in \(appearance.rawValue)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testAPetalWithNothingMeasuredAndARowsBarStandOutFromWhatLiesUnderThem() throws {
+        for (scheme, appearance, panel) in panels {
+            for tone in tones {
+                let dots = try ColorProbe.lay(NSColor(PetalLook.dots(of: tone, scheme: scheme)), over: panel, in: appearance)
+                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(dots, panel), 3, "\(tone) in \(appearance.rawValue)")
+                let row = try ColorProbe.lay(NSColor(tone.solid), opacity: 0.1, over: panel, in: appearance)
+                XCTAssertGreaterThanOrEqual(ColorProbe.contrast(try ColorProbe.resolve(NSColor(tone.line), in: appearance), row), 3, "\(tone) in \(appearance.rawValue)")
+            }
+        }
+    }
+}
+
+final class ProviderKeyTests: XCTestCase {
+    func testTheFirstNineProvidersOpenWithADigit() {
+        XCTAssertEqual((0...9).map(ProviderKey.digit(at:)), ["1", "2", "3", "4", "5", "6", "7", "8", "9", nil])
+    }
+}
+
 final class EmblemGridTests: XCTestCase {
     func testEmblemsFillRowsOfOneTwoOrThreeAndTooManyProvidersFallBackToRows() {
         XCTAssertEqual((0...10).map(EmblemGrid.columns(forProviderCount:)), [nil, 1, 2, 2, 2, 3, 3, 3, 3, 3, nil])
+    }
+
+    func testAnEmblemFillsItsCellAndAProviderAloneGetsALargerOne() {
+        let body = CGSize(width: PanelMetrics.size.width, height: 420)
+        func diameter(columns: Int, rows: Int) -> CGFloat { EmblemGrid.diameter(in: body, columns: columns, rows: rows) }
+
+        XCTAssertEqual(diameter(columns: 1, rows: 1), 250)
+        XCTAssertEqual(diameter(columns: 2, rows: 1), 170)
+        XCTAssertEqual(diameter(columns: 2, rows: 2), 151)
+        XCTAssertEqual(diameter(columns: 3, rows: 2), 104)
+        XCTAssertEqual(EmblemGrid.diameter(in: .zero, columns: 3, rows: 3), 0)
+    }
+
+    func testLargeFlowersOfTwoToEightAccountsCarryFigures() {
+        XCTAssertEqual([1, 2, 8, 9].map { EmblemGrid.showsFigures(petalCount: $0, diameter: 160) }, [false, true, true, false])
+        XCTAssertFalse(EmblemGrid.showsFigures(petalCount: 5, diameter: 159))
+    }
+}
+
+// The front page as the panel hosts it.
+final class FrontPageLayoutTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @MainActor
+    func testAWeekFullOfReturnsNeverMakesThePageWiderThanThePanel() {
+        // On every day of the week two accounts of each provider come back.
+        func out(_ id: String, day: Int) -> UsageReportDraft {
+            Fixture.claude(id, week: 100, weekResets: now.addingTimeInterval(Double(day) * 86_400 + 7_500))
+        }
+        let claude = (0..<7).flatMap { day in (0..<4).map { out("\(day)-\($0)", day: day) } }
+        let codex = (0..<7).map { day in
+            Fixture.report("openai-codex", "\(day)", [
+                Fixture.quota("openai-codex", "openai-codex:7d", "7 days", used: 100, window: ("7 days", 168), resetsAt: now.addingTimeInterval(Double(day) * 86_400 + 9_000)),
+            ])
+        }
+
+        XCTAssertEqual(width(of: page(claude)), PanelMetrics.size.width)
+        XCTAssertEqual(width(of: page(claude + codex)), PanelMetrics.size.width)
+    }
+
+    @MainActor
+    func testALongNameNeverMakesThePageWiderThanThePanel() {
+        let name = "a-provider-with-a-name-that-is-far-too-long-for-a-button"
+
+        XCTAssertEqual(width(of: page([Fixture.claude("a", week: 20)], problems: [RealisticFixture.problem(.disconnected, provider: name)])), PanelMetrics.size.width)
+    }
+
+    @MainActor
+    private func page(_ reports: [UsageReportDraft], problems: [AccountProblem] = []) -> FrontPage {
+        FrontPage(
+            details: UsageSnapshot(generatedAt: now, reportDrafts: reports, accountProblems: problems).providerDetails(now: now),
+            logos: .empty, now: now, route: .flower, pendingSignIns: [], namespace: nil,
+            actions: FrontPageActions(open: { _ in }, signIn: { _ in }, showsInMenuBar: { _ in .constant(true) })
+        )
+    }
+
+    @MainActor
+    private func width(of page: FrontPage) -> CGFloat {
+        NSHostingController(rootView: page).sizeThatFits(in: PanelMetrics.size).width
+    }
+}
+
+final class ThinBarTests: XCTestCase {
+    @MainActor
+    func testAnUnknownShareIsAHollowBarAndNeverReadsAsAnUnusedOne() throws {
+        // How much of the bar's middle line is inked, away from its ends.
+        func ink(_ used: Double?) throws -> CGFloat {
+            let renderer = ImageRenderer(content: ThinBar(used: used, color: .blue).frame(width: 60))
+            renderer.scale = 2
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 4, y: bitmap.pixelsHigh / 2)).alphaComponent
+        }
+
+        XCTAssertEqual(try ink(nil), 0, accuracy: 0.02)
+        XCTAssertGreaterThan(try ink(0), 0.05)
+        XCTAssertEqual(try ink(1), 1, accuracy: 0.02)
     }
 }
 

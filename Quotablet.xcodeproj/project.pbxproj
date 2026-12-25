@@ -95,6 +95,19 @@
 		A10000000000000000000059 /* UsageHistoryTests.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000036 /* UsageHistoryTests.swift */; };
 		A1000000000000000000005A /* UsageAlertsTests.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000037 /* UsageAlertsTests.swift */; };
 		A1000000000000000000005B /* OMPActionsTests.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000038 /* OMPActionsTests.swift */; };
+		A1000000000000000000005C /* ResetCard.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* ResetCard.swift */; };
+		A1000000000000000000005D /* PanelMessage.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* PanelMessage.swift */; };
+		A1000000000000000000005E /* PanelMessage.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* PanelMessage.swift */; };
+		A1000000000000000000005F /* PanelStyle.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003A /* PanelStyle.swift */; };
+		A10000000000000000000060 /* PanelStyle.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003A /* PanelStyle.swift */; };
+		A10000000000000000000061 /* PageChange.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003B /* PageChange.swift */; };
+		A10000000000000000000062 /* PageChange.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003B /* PageChange.swift */; };
+		A10000000000000000000063 /* StatusInk.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003C /* StatusInk.swift */; };
+		A10000000000000000000064 /* StatusInk.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003C /* StatusInk.swift */; };
+		A10000000000000000000065 /* NoticeCard.swift in App Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003D /* NoticeCard.swift */; };
+		A10000000000000000000066 /* NoticeCard.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003D /* NoticeCard.swift */; };
+		A10000000000000000000067 /* StatusInkTests.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003E /* StatusInkTests.swift */; };
+		A10000000000000000000068 /* PanelMessageTests.swift in Test Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003F /* PanelMessageTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -153,6 +166,13 @@
 		B10000000000000000000036 /* UsageHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageHistoryTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000037 /* UsageAlertsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageAlertsTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000038 /* OMPActionsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OMPActionsTests.swift; sourceTree = "<group>"; };
+		B10000000000000000000039 /* PanelMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelMessage.swift; sourceTree = "<group>"; };
+		B1000000000000000000003A /* PanelStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelStyle.swift; sourceTree = "<group>"; };
+		B1000000000000000000003B /* PageChange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageChange.swift; sourceTree = "<group>"; };
+		B1000000000000000000003C /* StatusInk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusInk.swift; sourceTree = "<group>"; };
+		B1000000000000000000003D /* NoticeCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoticeCard.swift; sourceTree = "<group>"; };
+		B1000000000000000000003E /* StatusInkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusInkTests.swift; sourceTree = "<group>"; };
+		B1000000000000000000003F /* PanelMessageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelMessageTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -192,11 +212,11 @@
 		};
 		D10000000000000000000005 /* Domain */ = {isa = PBXGroup; path = Domain; sourceTree = "<group>"; children = (B10000000000000000000001 /* UsageDomain.swift */, B10000000000000000000014 /* AccountCompany.swift */, B10000000000000000000027 /* UsagePace.swift */, B10000000000000000000028 /* AccountReadiness.swift */, B10000000000000000000029 /* AccountFacts.swift */, B1000000000000000000002A /* UsageHistory.swift */, B1000000000000000000002B /* UsageAlerts.swift */,); };
 		D10000000000000000000006 /* OMP */ = {isa = PBXGroup; path = OMP; sourceTree = "<group>"; children = (B10000000000000000000002 /* OMPClient.swift */, B10000000000000000000024 /* AntigravityClient.swift */, B1000000000000000000002C /* OMPActions.swift */, B1000000000000000000002D /* SignInCommand.swift */,); };
-		D10000000000000000000007 /* Store */ = {isa = PBXGroup; path = Store; sourceTree = "<group>"; children = (B10000000000000000000003 /* AppPersistence.swift */, B10000000000000000000004 /* UsageStore.swift */, B1000000000000000000002E /* StoreActions.swift */,); };
-		D10000000000000000000008 /* UI */ = {isa = PBXGroup; path = UI; sourceTree = "<group>"; children = (B10000000000000000000005 /* UsagePanel.swift */, B1000000000000000000000D /* ProviderMenuBarRenderer.swift */, B1000000000000000000000E /* ProviderLogos.swift */, B10000000000000000000013 /* ProviderPage.swift */, B10000000000000000000011 /* ProviderFlower.swift */, B10000000000000000000015 /* CompanyLogos.swift */, B1000000000000000000002F /* PetalFlower.swift */, B10000000000000000000030 /* FrontPage.swift */, B10000000000000000000031 /* UsageTrendView.swift */, B10000000000000000000032 /* ResetCard.swift */,); };
+		D10000000000000000000007 /* Store */ = {isa = PBXGroup; path = Store; sourceTree = "<group>"; children = (B10000000000000000000003 /* AppPersistence.swift */, B10000000000000000000004 /* UsageStore.swift */, B1000000000000000000002E /* StoreActions.swift */, B10000000000000000000039 /* PanelMessage.swift */,); };
+		D10000000000000000000008 /* UI */ = {isa = PBXGroup; path = UI; sourceTree = "<group>"; children = (B10000000000000000000005 /* UsagePanel.swift */, B1000000000000000000000D /* ProviderMenuBarRenderer.swift */, B1000000000000000000000E /* ProviderLogos.swift */, B10000000000000000000013 /* ProviderPage.swift */, B10000000000000000000011 /* ProviderFlower.swift */, B10000000000000000000015 /* CompanyLogos.swift */, B1000000000000000000002F /* PetalFlower.swift */, B10000000000000000000030 /* FrontPage.swift */, B10000000000000000000031 /* UsageTrendView.swift */, B10000000000000000000032 /* ResetCard.swift */, B1000000000000000000003A /* PanelStyle.swift */, B1000000000000000000003B /* PageChange.swift */, B1000000000000000000003C /* StatusInk.swift */, B1000000000000000000003D /* NoticeCard.swift */,); };
 		D10000000000000000000009 /* App */ = {isa = PBXGroup; path = App; sourceTree = "<group>"; children = (B10000000000000000000006 /* QuotabletApp.swift */, B10000000000000000000033 /* NotificationCenterDelivery.swift */,); };
 		D1000000000000000000000B /* Resources */ = {isa = PBXGroup; path = Resources; sourceTree = "<group>"; children = (B10000000000000000000017 /* company-suresoft.png */, B10000000000000000000018 /* company-gmail.png */, B10000000000000000000019 /* company-kakao.png */, B1000000000000000000001A /* company-naver.png */, B1000000000000000000001B /* company-apple.png */, B1000000000000000000001C /* anthropic.pdf */, B10000000000000000000026 /* antigravity.pdf */, B1000000000000000000001D /* cursor-on-dark.pdf */, B1000000000000000000001E /* cursor-on-light.pdf */, B1000000000000000000001F /* google-ai-ultra.pdf */, B10000000000000000000020 /* openai-codex-on-dark.pdf */, B10000000000000000000021 /* openai-codex-on-light.pdf */, B10000000000000000000022 /* xai-oauth-on-dark.pdf */, B10000000000000000000023 /* xai-oauth-on-light.pdf */,); };
-		D10000000000000000000003 /* QuotabletTests */ = {isa = PBXGroup; path = QuotabletTests; sourceTree = "<group>"; children = (B10000000000000000000007 /* UsageDomainTests.swift */, B10000000000000000000008 /* UsageStoreTests.swift */, B10000000000000000000009 /* OMPClientTests.swift */, B10000000000000000000025 /* AntigravityClientTests.swift */, B10000000000000000000010 /* ProviderLogosTests.swift */, B10000000000000000000012 /* ProviderFlowerTests.swift */, B10000000000000000000016 /* AccountCompanyTests.swift */, B10000000000000000000034 /* UsagePaceTests.swift */, B10000000000000000000035 /* AccountReadinessTests.swift */, B10000000000000000000036 /* UsageHistoryTests.swift */, B10000000000000000000037 /* UsageAlertsTests.swift */, B10000000000000000000038 /* OMPActionsTests.swift */,); };
+		D10000000000000000000003 /* QuotabletTests */ = {isa = PBXGroup; path = QuotabletTests; sourceTree = "<group>"; children = (B10000000000000000000007 /* UsageDomainTests.swift */, B10000000000000000000008 /* UsageStoreTests.swift */, B10000000000000000000009 /* OMPClientTests.swift */, B10000000000000000000025 /* AntigravityClientTests.swift */, B10000000000000000000010 /* ProviderLogosTests.swift */, B10000000000000000000012 /* ProviderFlowerTests.swift */, B10000000000000000000016 /* AccountCompanyTests.swift */, B10000000000000000000034 /* UsagePaceTests.swift */, B10000000000000000000035 /* AccountReadinessTests.swift */, B10000000000000000000036 /* UsageHistoryTests.swift */, B10000000000000000000037 /* UsageAlertsTests.swift */, B10000000000000000000038 /* OMPActionsTests.swift */, B1000000000000000000003E /* StatusInkTests.swift */, B1000000000000000000003F /* PanelMessageTests.swift */,); };
 		D10000000000000000000004 /* Products */ = {isa = PBXGroup; name = Products; sourceTree = "<group>"; children = (B1000000000000000000000A /* Quotablet.app */, B1000000000000000000000B /* QuotabletTests.xctest */,); };
 /* End PBXGroup section */
 
@@ -285,6 +305,11 @@
 				A10000000000000000000053 /* UsageTrendView.swift in App Sources */,
 				A10000000000000000000055 /* ResetCard.swift in App Sources */,
 				A10000000000000000000056 /* NotificationCenterDelivery.swift in App Sources */,
+				A1000000000000000000005D /* PanelMessage.swift in App Sources */,
+				A1000000000000000000005F /* PanelStyle.swift in App Sources */,
+				A10000000000000000000061 /* PageChange.swift in App Sources */,
+				A10000000000000000000063 /* StatusInk.swift in App Sources */,
+				A10000000000000000000065 /* NoticeCard.swift in App Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -326,6 +351,14 @@
 				A10000000000000000000059 /* UsageHistoryTests.swift in Test Sources */,
 				A1000000000000000000005A /* UsageAlertsTests.swift in Test Sources */,
 				A1000000000000000000005B /* OMPActionsTests.swift in Test Sources */,
+				A1000000000000000000005C /* ResetCard.swift in Test Sources */,
+				A1000000000000000000005E /* PanelMessage.swift in Test Sources */,
+				A10000000000000000000060 /* PanelStyle.swift in Test Sources */,
+				A10000000000000000000062 /* PageChange.swift in Test Sources */,
+				A10000000000000000000064 /* StatusInk.swift in Test Sources */,
+				A10000000000000000000066 /* NoticeCard.swift in Test Sources */,
+				A10000000000000000000067 /* StatusInkTests.swift in Test Sources */,
+				A10000000000000000000068 /* PanelMessageTests.swift in Test Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

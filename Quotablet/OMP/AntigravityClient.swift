@@ -13,9 +13,9 @@ enum AntigravityClientError: Error, Equatable, LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .executableNotFound:
-            "Antigravity CLI (agy) was not found."
+            "Antigravity CLI was not found."
         case .configuredExecutableUnavailable:
-            "The configured Antigravity CLI path is unavailable. Choose another path or use automatic discovery."
+            "Antigravity CLI is not where you chose it."
         case .launchFailed:
             "Antigravity CLI could not be started."
         case .commandFailed(let status):

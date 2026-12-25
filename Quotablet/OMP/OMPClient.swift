@@ -60,9 +60,9 @@ enum OMPClientError: Error, Equatable, LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .executableNotFound:
-            "OMP was not found. Choose the omp executable."
+            "OMP was not found."
         case .configuredExecutableUnavailable:
-            "The configured OMP path is unavailable. Choose another path or use automatic discovery."
+            "OMP is not where you chose it."
         case .launchFailed:
             "OMP could not be started."
         case .commandFailed(let status):
@@ -75,6 +75,14 @@ enum OMPClientError: Error, Equatable, LocalizedError, Sendable {
             "OMP returned an unreadable usage response."
         case .cancelled:
             "The OMP request was cancelled."
+        }
+    }
+
+    // The command never ran, so it can have changed nothing.
+    var isBeforeLaunch: Bool {
+        switch self {
+        case .executableNotFound, .configuredExecutableUnavailable, .launchFailed: true
+        case .commandFailed, .timedOut, .outputTooLarge, .invalidResponse, .cancelled: false
         }
     }
 }
@@ -216,6 +224,12 @@ struct OMPClient: Sendable {
             provider: provider,
             kind: kind,
             privateDisplayLabel: privateDisplayLabel(of: entry.identity),
+            sourceAccount: ids(
+                accountID: entry.identity.accountID,
+                organizationID: entry.identity.organizationID,
+                projectID: entry.identity.projectID,
+                loginIDs: entry.loginIDs
+            ),
             reason: isDisconnected ? disconnectReason(from: entry.cause) : nil,
             since: isDisconnected ? entry.disabledAt?.date : nil
         )
@@ -233,15 +247,20 @@ struct OMPClient: Sendable {
     }
 
     private static func sourceAccount(for report: OMPWireReport) -> SourceAccountIdentity? {
-        let identity = SourceAccountIdentity(
-            accountID: Self.nonEmpty(report.metadata?.accountID) ?? Self.uniqueNonEmpty(report.limits.map { $0.scope.accountID }),
-            organizationID: Self.nonEmpty(report.metadata?.organizationID),
-            projectID: Self.nonEmpty(report.metadata?.projectID)
+        ids(
+            accountID: nonEmpty(report.metadata?.accountID) ?? uniqueNonEmpty(report.limits.map { $0.scope.accountID }),
+            organizationID: report.metadata?.organizationID,
+            projectID: report.metadata?.projectID,
+            loginIDs: report.metadata?.loginIDs
         )
-        guard identity.accountID != nil || identity.organizationID != nil || identity.projectID != nil else {
-            return nil
-        }
-        return identity
+    }
+
+    // Nil when there is none.
+    private static func ids(accountID: String?, organizationID: String?, projectID: String?, loginIDs: [Int]? = nil) -> SourceAccountIdentity? {
+        let ids = SourceAccountIdentity(
+            accountID: nonEmpty(accountID), organizationID: nonEmpty(organizationID), projectID: nonEmpty(projectID), loginIDs: loginIDs
+        )
+        return ids == SourceAccountIdentity(accountID: nil, organizationID: nil, projectID: nil) ? nil : ids
     }
 
     // The count OMP gives, plus what it may spend now and when the soonest credit expires. A credit with an unreadable time is dropped,
@@ -338,9 +357,13 @@ private struct OMPWireAccountEntry: Decodable {
     let identity: OMPWireMetadata
     let cause: String?
     let disabledAt: OMPWireDate?
+    // A disabled credential gives the number of its login under this name. An account without a report gives none.
+    private let id: Readable<Int>?
+
+    var loginIDs: [Int]? { identity.loginIDs ?? id?.value.map { [$0] } }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, cause
+        case provider, cause, id
         case disabledAt = "disabledAtMs"
     }
 
@@ -349,6 +372,7 @@ private struct OMPWireAccountEntry: Decodable {
         provider = try container.decode(String.self, forKey: .provider)
         cause = try container.decodeIfPresent(String.self, forKey: .cause)
         disabledAt = try container.decodeIfPresent(OMPWireDate.self, forKey: .disabledAt)
+        id = try container.decodeIfPresent(Readable<Int>.self, forKey: .id)
         identity = try OMPWireMetadata(from: decoder)
     }
 }
@@ -367,6 +391,11 @@ private struct OMPWireMetadata: Decodable {
     let organizationID: String?
     let organizationName: String?
     let projectID: String?
+    // Which login the report is of, and all of them when OMP joined the reports of several.
+    let credentialId: Readable<Int>?
+    let credentialIds: Readable<[Int]>?
+
+    var loginIDs: [Int]? { credentialIds?.value ?? credentialId?.value.map { [$0] } }
 
     private enum CodingKeys: String, CodingKey {
         case email
@@ -374,6 +403,7 @@ private struct OMPWireMetadata: Decodable {
         case organizationID = "orgId"
         case organizationName = "orgName"
         case projectID = "projectId"
+        case credentialId, credentialIds
     }
 }
 

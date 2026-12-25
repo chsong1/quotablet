@@ -529,14 +529,44 @@ final class OMPClientTests: XCTestCase {
                 provider: "anthropic",
                 kind: .disconnected,
                 privateDisplayLabel: "person@example.invalid",
+                sourceAccount: SourceAccountIdentity(accountID: nil, organizationID: nil, projectID: nil, loginIDs: [7]),
                 reason: "Refresh token not found or invalid",
                 since: Date(timeIntervalSince1970: 1_799_996_400)
             ),
-            AccountProblem(provider: "anthropic", kind: .disconnected, privateDisplayLabel: "claude-account", reason: "token revoked by provider", since: nil),
-            AccountProblem(provider: "openai-codex", kind: .noUsageData, privateDisplayLabel: "Synthetic Org", reason: nil, since: nil),
-            AccountProblem(provider: "cursor", kind: .noUsageData, privateDisplayLabel: "cursor-project", reason: nil, since: nil),
+            AccountProblem(
+                provider: "anthropic", kind: .disconnected, privateDisplayLabel: "claude-account",
+                sourceAccount: SourceAccountIdentity(accountID: "claude-account", organizationID: nil, projectID: nil, loginIDs: [8]),
+                reason: "token revoked by provider", since: nil
+            ),
+            AccountProblem(
+                provider: "openai-codex", kind: .noUsageData, privateDisplayLabel: "Synthetic Org",
+                sourceAccount: SourceAccountIdentity(accountID: "codex-account", organizationID: nil, projectID: nil), reason: nil, since: nil
+            ),
+            AccountProblem(
+                provider: "cursor", kind: .noUsageData, privateDisplayLabel: "cursor-project",
+                sourceAccount: SourceAccountIdentity(accountID: nil, organizationID: nil, projectID: "cursor-project"), reason: nil, since: nil
+            ),
             AccountProblem(provider: "xai-oauth", kind: .noUsageData, privateDisplayLabel: nil, reason: nil, since: nil)
         ])
+    }
+
+    func testAReportNamesItsLoginsAndANumberThatCannotBeReadNeverCostsTheReport() throws {
+        func logins(_ metadata: String) throws -> [Int]? {
+            let payload = Data(#"{"generatedAt":1800000000000,"reports":[{"provider":"anthropic","fetchedAt":1800000000000,"metadata":\#(metadata),"limits":[]}]}"#.utf8)
+            let snapshot = try OMPClient.decode(payload)
+            // The numbers outlive a restart.
+            let saved = try JSONDecoder().decode(UsageSnapshot.self, from: JSONEncoder().encode(snapshot))
+            XCTAssertEqual(saved.reports.map(\.sourceAccount), snapshot.reports.map(\.sourceAccount))
+            return try XCTUnwrap(snapshot.reports.first).sourceAccount?.loginIDs
+        }
+
+        XCTAssertEqual(try logins(#"{"accountId":"a","credentialId":3}"#), [3])
+        XCTAssertEqual(try logins(#"{"credentialId":3}"#), [3])
+        // OMP joined the reports of two logins.
+        XCTAssertEqual(try logins(#"{"accountId":"a","credentialId":3,"credentialIds":[3,4]}"#), [3, 4])
+        XCTAssertEqual(try logins(#"{"accountId":"a","credentialId":3,"credentialIds":"odd"}"#), [3])
+        XCTAssertNil(try logins(#"{"accountId":"a","credentialId":"odd"}"#))
+        XCTAssertNil(try logins(#"{"accountId":"a"}"#))
     }
 
     func testOutputWithoutEitherListDecodesWithNoProblemAccounts() throws {
@@ -561,7 +591,7 @@ final class OMPClientTests: XCTestCase {
                 { "id": 1, "type": "oauth", "cause": "an entry without a provider" },
                 "not an object",
                 { "id": 2, "provider": "   ", "type": "oauth", "cause": "a blank provider" },
-                { "id": 3, "provider": "anthropic", "type": "oauth", "cause": "oauth refresh failed: token revoked" }
+                { "id": "a number that cannot be read", "provider": "anthropic", "type": "oauth", "cause": "oauth refresh failed: token revoked" }
               ]
             }
             """#.utf8

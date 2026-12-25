@@ -27,7 +27,8 @@ struct UsageHistory: Equatable, Sendable {
         let candidates = series.filter { $0.limitID == limitID }
         let facts = accounts.map(\.facts)
         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return [] }
-        // A provider's only account can come without any fact, as Cursor's does. The account that OMP recorded last is then the one.
+        // A provider's only account can come without any fact, as one with an API key does, and the record names no login. The account that OMP recorded last
+        // is then the one.
         if accounts.count == 1, facts[0].isEmpty {
             return candidates.max { ($0.samples.last?.at ?? .distantPast) < ($1.samples.last?.at ?? .distantPast) }?.samples ?? []
         }
@@ -54,23 +55,48 @@ struct UsageTrend: Equatable, Sendable {
         let cycle: Int
     }
 
+    // The highest reading of one day.
+    struct Day: Equatable, Sendable {
+        let start: Date
+        let used: Double
+    }
+
     // A smaller drop than this is rounding and no reset.
     private static let resetDrop = 0.01
 
     let range: ClosedRange<Date>
     let points: [Point]
+    // The days with a reading, oldest first, for a limit whose window lasts no longer than a day. A line through a cycle or more a day would be a
+    // comb, so such a limit is drawn as a bar for each day. Nil for every other limit.
+    let days: [Day]?
     // The share used when each finished cycle ended.
     let finishedCycles: [Double]
 
     var peak: Double? { points.map(\.used).max() }
 
-    init(samples: [UsageSample], range days: TrendRange, now: Date, maximumPoints: Int = 240) {
-        range = now.addingTimeInterval(-days.span)...now
+    // What the chart shows at a moment: the highest reading of its day for a limit drawn by day, else the last reading before it, because a limit's
+    // use holds until the next one. Nil where nothing was read.
+    func reading(at date: Date, calendar: Calendar = .current) -> (at: Date, used: Double)? {
+        if let days {
+            let start = calendar.startOfDay(for: date)
+            return days.first { $0.start == start }.map { ($0.start, $0.used) }
+        }
+        return points.last { $0.at <= date }.map { ($0.at, $0.used) }
+    }
+
+    // `windowLength` is how long the limit's window lasts, and nil when nothing says.
+    init(
+        samples: [UsageSample], range reach: TrendRange, windowLength: TimeInterval? = nil, now: Date, calendar: Calendar = .current, maximumPoints: Int = 240
+    ) {
+        let range = now.addingTimeInterval(-reach.span)...now
+        let samples = samples.filter { range.contains($0.at) }
+        self.range = range
+        days = windowLength.flatMap { $0 <= 86_400 ? Self.days(of: samples, calendar: calendar) : nil }
         var points: [Point] = []
         var finished: [Double] = []
         var cycle = 0
         var previous: UsageSample?
-        for sample in samples where range.contains(sample.at) {
+        for sample in samples {
             if let last = previous {
                 if let reset = last.resetsAt, reset > last.at, reset <= sample.at {
                     // The last reading stands until the reset, and the next cycle starts there from nothing.
@@ -86,8 +112,14 @@ struct UsageTrend: Equatable, Sendable {
             points.append(Point(at: sample.at, used: sample.used, cycle: cycle))
             previous = sample
         }
-        self.points = Self.thinned(points, over: days.span / Double(max(maximumPoints, 1)))
+        self.points = Self.thinned(points, over: reach.span / Double(max(maximumPoints, 1)))
         finishedCycles = finished
+    }
+
+    private static func days(of samples: [UsageSample], calendar: Calendar) -> [Day] {
+        Dictionary(grouping: samples) { calendar.startOfDay(for: $0.at) }
+            .map { Day(start: $0.key, used: $0.value.map(\.used).max() ?? 0) }
+            .sorted { $0.start < $1.start }
     }
 
     // Keeps the last point of each stretch of `step` seconds, which is the highest one, and both ends of every cycle.

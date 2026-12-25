@@ -47,6 +47,13 @@ private struct SyntheticLogo {
 }
 
 private extension XCTestCase {
+    // Only a provider that is out prints a time, so every other image is the same whenever it is drawn.
+    func menuBarImage(
+        for providers: [ProviderUsage], style: MenuBarStyle = .full, logos: ProviderLogoCatalog, now: Date = RealisticFixture.fetchedAt
+    ) -> NSImage {
+        ProviderMenuBarRenderer.image(for: providers, style: style, logos: logos, now: now)
+    }
+
     func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("QuotabletTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -362,8 +369,8 @@ final class ProviderMenuBarRendererTests: XCTestCase {
     func testALogoReplacesTheBadgeSoTheImageGrowsByTheDifferenceInWidth() throws {
         let providers = [usage("anthropic", 0.5)]
 
-        let bare = ProviderMenuBarRenderer.image(for: providers, logos: .empty)
-        let logo = ProviderMenuBarRenderer.image(for: providers, logos: try catalog(["anthropic.png": SyntheticLogo()]))
+        let bare = menuBarImage(for: providers, logos: .empty)
+        let logo = menuBarImage(for: providers, logos: try catalog(["anthropic.png": SyntheticLogo()]))
 
         XCTAssertEqual(logo.size.width - bare.size.width, 16)
         XCTAssertEqual(logo.size.height, 16)
@@ -372,7 +379,7 @@ final class ProviderMenuBarRendererTests: XCTestCase {
     }
 
     func testLogoPixelsKeepTheSourceColorsExactlyInEveryAppearance() throws {
-        let image = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5)], logos: try catalog(["anthropic.png": darkLogo]))
+        let image = menuBarImage(for: [usage("anthropic", 0.5)], logos: try catalog(["anthropic.png": darkLogo]))
 
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let raster = try render(image, in: appearance)
@@ -386,15 +393,15 @@ final class ProviderMenuBarRendererTests: XCTestCase {
 
     func testTheLogoVariantFollowsTheAppearanceTheImageIsDrawnIn() throws {
         let files = ["anthropic-on-dark.png": darkLogo, "anthropic-on-light.png": lightLogo]
-        let image = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5)], logos: try catalog(files))
+        let image = menuBarImage(for: [usage("anthropic", 0.5)], logos: try catalog(files))
 
         XCTAssertEqual(try render(image, in: .darkAqua).pixel(column: 30, row: 3), [200, 30, 90, 255])
         XCTAssertEqual(try render(image, in: .aqua).pixel(column: 30, row: 3), [250, 190, 20, 255])
     }
 
     func testAnAppearanceWithoutAVariantGetsTheBadgeAndTheImageFitsTheWiderLayout() throws {
-        let image = ProviderMenuBarRenderer.image(for: [usage("ibm", 0.5)], logos: try catalog(["ibm-on-dark.png": darkLogo]))
-        let bare = ProviderMenuBarRenderer.image(for: [usage("ibm", 0.5)], logos: .empty)
+        let image = menuBarImage(for: [usage("ibm", 0.5)], logos: try catalog(["ibm-on-dark.png": darkLogo]))
+        let bare = menuBarImage(for: [usage("ibm", 0.5)], logos: .empty)
 
         let dark = try render(image, in: .darkAqua)
         let light = try render(image, in: .aqua)
@@ -407,8 +414,8 @@ final class ProviderMenuBarRendererTests: XCTestCase {
 
     func testStaleDataChangesOnlyTheTextAndNeverTheLogoPixels() throws {
         let logos = try catalog(["anthropic.png": darkLogo])
-        let fresh = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5)], logos: logos)
-        let stale = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5, isStale: true)], logos: logos)
+        let fresh = menuBarImage(for: [usage("anthropic", 0.5)], logos: logos)
+        let stale = menuBarImage(for: [usage("anthropic", 0.5, isStale: true)], logos: logos)
 
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let freshRaster = try render(fresh, in: appearance)
@@ -424,7 +431,7 @@ final class ProviderMenuBarRendererTests: XCTestCase {
 
     func testTextSitsAtLeastThreePointsFromItsLogoAndProvidersAreAtLeastEightPointsApart() throws {
         let logos = try catalog(["anthropic.png": darkLogo, "openai-codex.png": lightLogo])
-        let image = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5), usage("openai-codex", 0.94)], logos: logos)
+        let image = menuBarImage(for: [usage("anthropic", 0.5), usage("openai-codex", 0.94)], logos: logos)
 
         let runs = try render(image).inkRuns
 
@@ -438,8 +445,8 @@ final class ProviderMenuBarRendererTests: XCTestCase {
 
     func testAnUnknownShareDrawsAnEnDashInsteadOfDigits() throws {
         let logos = try catalog(["anthropic.png": darkLogo])
-        let unknown = ProviderMenuBarRenderer.image(for: [usage("anthropic", nil)], logos: logos)
-        let known = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5)], logos: logos)
+        let unknown = menuBarImage(for: [usage("anthropic", nil)], logos: logos)
+        let known = menuBarImage(for: [usage("anthropic", 0.5)], logos: logos)
 
         let raster = try render(unknown)
 
@@ -450,8 +457,8 @@ final class ProviderMenuBarRendererTests: XCTestCase {
 
     func testAProblemAccountDrawsARedDotAfterTheTextAndLeavesTheLogoAndTheTextUntouched() throws {
         let logos = try catalog(["anthropic.png": darkLogo])
-        let clean = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5)], logos: logos)
-        let flagged = ProviderMenuBarRenderer.image(for: [usage("anthropic", 0.5, disconnected: 1)], logos: logos)
+        let clean = menuBarImage(for: [usage("anthropic", 0.5)], logos: logos)
+        let flagged = menuBarImage(for: [usage("anthropic", 0.5, disconnected: 1)], logos: logos)
 
         XCTAssertEqual(flagged.size.width - clean.size.width, 7)
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -469,9 +476,19 @@ final class ProviderMenuBarRendererTests: XCTestCase {
         }
     }
 
+    func testAnAccountThatOnlyLacksUsageDataDrawsNoDot() throws {
+        let logos = try catalog(["anthropic.png": darkLogo])
+        for style in MenuBarStyle.allCases {
+            let clean = menuBarImage(for: [usage("anthropic", 0.5)], style: style, logos: logos)
+            let silent = menuBarImage(for: [usage("anthropic", 0.5, noUsageData: 2)], style: style, logos: logos)
+
+            XCTAssertEqual(silent.size, clean.size, "\(style)")
+        }
+    }
+
     func testAProviderWithNoReportDrawsItsLogoADashAndTheDot() throws {
         let logos = try catalog(["anthropic.png": darkLogo])
-        let image = ProviderMenuBarRenderer.image(for: [usage("anthropic", nil, accounts: 0, disconnected: 5)], logos: logos)
+        let image = menuBarImage(for: [usage("anthropic", nil, accounts: 0, disconnected: 5)], logos: logos)
 
         let raster = try render(image)
 
@@ -480,7 +497,7 @@ final class ProviderMenuBarRendererTests: XCTestCase {
     }
 
     func testTextAndBadgeAreDrawnInTheLabelColorOfTheAppearance() throws {
-        let image = ProviderMenuBarRenderer.image(for: [usage("ibm", 1)], logos: .empty)
+        let image = menuBarImage(for: [usage("ibm", 1)], logos: .empty)
 
         let dark = try render(image, in: .darkAqua)
         let light = try render(image, in: .aqua)
@@ -566,7 +583,7 @@ final class ProviderMenuBarRendererTests: XCTestCase {
                 )
             }
             let providers = UsageSnapshot(generatedAt: now, reportDrafts: drafts).providerUsage(now: now)
-            return try render(ProviderMenuBarRenderer.image(for: providers, logos: .empty))
+            return try render(menuBarImage(for: providers, logos: .empty))
         }
 
         let fresh = try raster(secondsOld: [60, 60])
@@ -581,7 +598,7 @@ final class ProviderMenuBarRendererTests: XCTestCase {
     func testTheCompactStyleDrawsABarThatFillsFromTheBottomBesideAnUntouchedLogo() throws {
         let logos = try catalog(["anthropic.png": darkLogo])
         func image(_ used: Double?, style: MenuBarStyle = .compact, disconnected: Int = 0) -> NSImage {
-            ProviderMenuBarRenderer.image(for: [usage("anthropic", used, disconnected: disconnected)], style: style, logos: logos)
+            menuBarImage(for: [usage("anthropic", used, disconnected: disconnected)], style: style, logos: logos)
         }
         // The bar stands 3 pt after the 30 pt logo, 3.5 pt wide and 14 pt high, at two pixels a point.
         let bar = 69
@@ -605,12 +622,60 @@ final class ProviderMenuBarRendererTests: XCTestCase {
         XCTAssertEqual(image(0.5, disconnected: 1).size.width - image(0.5).size.width, 7)
     }
 
+    func testASmallShareStaysSmallInTheCompactBarAndStillShows() throws {
+        // The bar alone, from its top row down.
+        func column(_ used: Double) throws -> [Double] {
+            let raster = try render(menuBarImage(for: [usage("anthropic", used)], style: .compact, logos: try catalog(["anthropic.png": darkLogo])))
+            return (0..<32).map { raster.alpha(column: 69, row: $0) }
+        }
+        func filledRows(_ used: Double) throws -> Int {
+            let empty = try column(0)
+            return try zip(column(used), empty).filter { $0 > $1 + 0.2 }.count
+        }
+
+        let heights = try [0.01, 0.12, 0.25, 0.5, 1].map(filledRows)
+
+        XCTAssertGreaterThan(heights[0], 0)
+        XCTAssertEqual(heights, heights.sorted())
+        XCTAssertEqual(Set(heights).count, heights.count)
+    }
+
+    func testAProviderWithNothingLeftTurnsRedUnlessItsDataIsOld() throws {
+        let out = AccountReadiness(ready: 0, known: 2)
+        func image(_ readiness: AccountReadiness, style: MenuBarStyle, isStale: Bool = false) throws -> NSImage {
+            menuBarImage(for: [usage("anthropic", 0.28, isStale: isStale, readiness: readiness, backAt: RealisticFixture.fetchedAt.addingTimeInterval(2_520))], style: style, logos: .empty)
+        }
+        // Pixels that are red and not merely dark. The badge has no color.
+        func redPixels(_ image: NSImage, in appearance: NSAppearance.Name) throws -> Int {
+            let raster = try render(image, in: appearance)
+            var count = 0
+            for row in 0..<raster.height {
+                for column in 0..<raster.width {
+                    let pixel = raster.pixel(column: column, row: row).map(Int.init)
+                    if pixel[3] > 128, pixel[0] > pixel[1] + 60, pixel[0] > pixel[2] + 60 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            for style in MenuBarStyle.allCases {
+                XCTAssertGreaterThan(try redPixels(image(out, style: style), in: appearance), 10, "\(style) in \(appearance.rawValue)")
+                XCTAssertEqual(try redPixels(image(AccountReadiness(ready: 1, known: 2), style: style), in: appearance), 0, "\(style) in \(appearance.rawValue)")
+                XCTAssertEqual(try redPixels(image(out, style: style, isStale: true), in: appearance), 0, "\(style) in \(appearance.rawValue)")
+            }
+        }
+        // The bar stands 3 pt after the 14 pt badge. Every account is out at 28% used, and the bar is full all the same.
+        let bar = try render(image(out, style: .compact))
+        XCTAssertEqual(bar.alpha(column: 37, row: 5), bar.alpha(column: 37, row: 26), accuracy: 0.02)
+    }
+
     func testTheSummaryStyleDrawsOneFlowerAndTheReadyCountForAllProviders() throws {
         func image(_ readiness: [AccountReadiness], isStale: Bool = false, disconnected: Int = 0) -> NSImage {
             let providers = zip(["anthropic", "openai-codex", "cursor"], readiness).map { id, readiness in
                 usage(id, 0.5, isStale: isStale, disconnected: disconnected, readiness: readiness)
             }
-            return ProviderMenuBarRenderer.image(for: providers, style: .summary, logos: .empty)
+            return menuBarImage(for: providers, style: .summary, logos: .empty)
         }
         let flower = 0..<32
         let some = image([AccountReadiness(ready: 4, known: 5), AccountReadiness(ready: 1, known: 3)])
@@ -622,6 +687,12 @@ final class ProviderMenuBarRendererTests: XCTestCase {
         XCTAssertLessThan(try render(image([AccountReadiness(ready: 5, known: 8)], isStale: true)).peakAlpha(columns: flower), try render(same).peakAlpha(columns: flower) - 0.2)
         XCTAssertEqual(image([AccountReadiness(ready: 5, known: 8)], disconnected: 1).size.width - same.size.width, 7)
         XCTAssertLessThan(image([.none]).size.width, same.size.width)
+        // A provider without a figure is never stale, and it says nothing about how old the count is.
+        let old = menuBarImage(
+            for: [usage("anthropic", 0.5, isStale: true, readiness: AccountReadiness(ready: 5, known: 8)), usage("cursor", nil, accounts: 0, noUsageData: 1)],
+            style: .summary, logos: .empty
+        )
+        XCTAssertLessThan(try render(old).peakAlpha(columns: flower), try render(same).peakAlpha(columns: flower) - 0.2)
     }
 
     func testTheSummarysFlowerShowsAnAccountThatIsOutAndOneThatIsReady() {
@@ -636,7 +707,9 @@ final class ProviderMenuBarRendererTests: XCTestCase {
         isStale: Bool = false,
         accounts: Int = 1,
         disconnected: Int = 0,
-        readiness: AccountReadiness = .none
+        noUsageData: Int = 0,
+        readiness: AccountReadiness = .none,
+        backAt: Date? = nil
     ) -> ProviderUsage {
         ProviderUsage(
             provider: provider,
@@ -646,14 +719,15 @@ final class ProviderMenuBarRendererTests: XCTestCase {
             isStale: isStale,
             attention: ProviderAttention(exhaustedAccounts: 0, nearLimitAccounts: 0),
             disconnectedCount: disconnected,
-            noUsageDataCount: 0,
-            readiness: readiness
+            noUsageDataCount: noUsageData,
+            readiness: readiness,
+            backAt: backAt
         )
     }
 
     // The letter I has a stem through the middle of the badge, where the tests look for the knocked-out letter.
     private func badge(_ used: Double?, isStale: Bool = false) -> NSImage {
-        ProviderMenuBarRenderer.image(for: [usage("ibm", used, isStale: isStale)], logos: .empty)
+        menuBarImage(for: [usage("ibm", used, isStale: isStale)], logos: .empty)
     }
 
     private func catalog(_ files: [String: SyntheticLogo]) throws -> ProviderLogoCatalog {

@@ -118,7 +118,7 @@ final class AntigravityClientTests: XCTestCase {
         XCTAssertEqual(detail.problems.count, 1)
         XCTAssertEqual(detail.problems[0].problem.kind, .disconnected)
         XCTAssertEqual(detail.problems[0].problem.reason, "Sign in required")
-        XCTAssertEqual(detail.problems[0].hint, "Sign in again in Antigravity CLI")
+        XCTAssertEqual(detail.problems[0].lines(now: Date()), ["Sign in required"])
         XCTAssertFalse((detail.problems[0].problem.reason ?? "").contains("synthetic-secret-token"))
     }
 

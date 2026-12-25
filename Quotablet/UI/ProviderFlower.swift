@@ -15,14 +15,6 @@ enum FlowerLayout: Equatable {
     }
 }
 
-extension ProviderUsage {
-    // The pill's text: the used share, a dash for a provider with no report, or "Unknown" for one whose reports hold no figure.
-    var usedText: String {
-        if usedFraction != nil { return "\(UsageFormatting.usedPercent(usedFraction)) used" }
-        return accountCount == 0 ? "—" : "Unknown"
-    }
-}
-
 extension LogoAppearance {
     init(_ scheme: ColorScheme) {
         self = scheme == .dark ? .dark : .light
@@ -37,42 +29,52 @@ enum LogoFit {
     }
 }
 
-// Names the pairs of views that grow or travel between the front page and a provider's page.
-enum PanelHero {
-    // The provider's logo, from the middle of its emblem to the page's header.
-    static func logo(_ provider: String) -> String { "logo.\(provider)" }
-    // The provider's emblem or row, which the page's tint grows out of.
-    static func tint(_ provider: String) -> String { "tint.\(provider)" }
-}
-
-extension View {
-    // Pairs this view with the view of the same `id` on the other page, so one grows or travels into the other.
-    // A nil namespace pairs nothing, which is how Reduce Motion falls back to a cross-fade.
-    @ViewBuilder
-    func paired(_ id: String, in namespace: Namespace.ID?) -> some View {
-        if let namespace {
-            matchedGeometryEffect(id: id, in: namespace)
-        } else {
-            self
-        }
+private extension View {
+    // What the flower and the row of a provider have in common as buttons: the keyboard focus, what they say, a tooltip and a menu. The button itself is
+    // the element that speaks, so it keeps its press action. An element around it would have none, and VoiceOver could not open the page.
+    func opens(
+        _ detail: ProviderDetail, at index: Int, now: Date, isSigningIn: Bool, focus: FocusState<String?>.Binding, actions: FrontPageActions
+    ) -> some View {
+        let usage = detail.usage
+        let name = ProviderRegistry.displayName(for: usage.provider)
+        return focused(focus, equals: usage.provider)
+            .accessibilityLabel(detail.emblemAccessibilityLabel(now: now))
+            .accessibilityInputLabels([name])
+            // The tooltip spells out a name that the caption had to cut, and names the key.
+            .help(ProviderKey.digit(at: index).map { "\(name) (⌘\($0))" } ?? name)
+            // A tooltip replaces the hint, so the hint comes after it.
+            .accessibilityHint("Shows accounts")
+            // Hiding a provider from the menu bar takes no trip through the More menu.
+            .contextMenu {
+                Toggle("Show in Menu Bar", isOn: actions.showsInMenuBar(usage.provider))
+                if usage.disconnectedCount > 0 {
+                    Button(SignInButton.title(isPending: isSigningIn)) { actions.signIn(usage.provider) }
+                }
+            }
     }
 }
 
 private enum EmblemMetrics {
-    static let maxDiameter: CGFloat = 180
-    static let inset: CGFloat = 18
+    // Only a provider with the page to itself has the room for it.
+    static let maxDiameter: CGFloat = 250
+    // From this size on a flower has room for each account's share and number, as on the provider's page.
+    static let figureDiameter: CGFloat = 160
     static let spacing: CGFloat = 12
     static let captionGap: CGFloat = 3
     static let captionHeight: CGFloat = 34
     // A tip badge is centered on its petal's tip, so half of it stands past the emblem.
     static let tipRoom: CGFloat = 8
+    // The height and the greatest width of a logo, as shares of its emblem. A wreath has more room for it than the disc in a flower.
+    static let flowerLogo = CGSize(width: 0.19, height: 0.155)
+    static let wreathLogo = CGSize(width: 0.28, height: 0.20)
     // The emblem that opens grows past the panel while it fades, and the others shrink away.
     static let openedScale: CGFloat = 2.6
     static let othersScale: CGFloat = 0.9
 }
 
-// How many emblems a row of the front page holds. Nil when there are too many providers for emblems to stay legible, so the front page lists them.
+// How the front page lays out its emblems.
 enum EmblemGrid {
+    // How many a row holds. Nil when there are too many providers for emblems to stay legible, so the front page lists them.
     static func columns(forProviderCount count: Int) -> Int? {
         switch count {
         case 1: 1
@@ -80,6 +82,22 @@ enum EmblemGrid {
         case 5...9: 3
         default: nil
         }
+    }
+
+    static func cellWidth(in size: CGSize, columns: Int) -> CGFloat {
+        (size.width - 2 * PanelMetrics.inset - CGFloat(columns - 1) * EmblemMetrics.spacing) / CGFloat(columns)
+    }
+
+    // As large as a cell allows, up to a limit. A cell also holds the tip badges' overhang and the caption.
+    static func diameter(in size: CGSize, columns: Int, rows: Int) -> CGFloat {
+        let down = (size.height - CGFloat(rows - 1) * EmblemMetrics.spacing) / CGFloat(rows)
+            - EmblemMetrics.captionGap - EmblemMetrics.captionHeight
+        return max(0, min(EmblemMetrics.maxDiameter, cellWidth(in: size, columns: columns) - 2 * EmblemMetrics.tipRoom, down - 2 * EmblemMetrics.tipRoom))
+    }
+
+    // A wreath has no petal for an account, and more petals than a provider's page draws are too narrow for figures.
+    static func showsFigures(petalCount: Int, diameter: CGFloat) -> Bool {
+        (2...FlowerLayout.petalRange.upperBound).contains(petalCount) && diameter >= EmblemMetrics.figureDiameter
     }
 }
 
@@ -107,40 +125,24 @@ struct ProviderMark: View {
         }
         .accessibilityHidden(true)
     }
-
-    // What the mark measures, for a caller that positions it before it draws.
-    static func size(provider: String, logos: ProviderLogoCatalog, appearance: LogoAppearance, height: CGFloat, maxWidth: CGFloat) -> CGSize {
-        guard let logo = logos.logo(for: provider, appearance: appearance) else { return CGSize(width: height, height: height) }
-        return LogoFit.size(aspectRatio: logo.aspectRatio, height: height, maxWidth: maxWidth)
-    }
 }
 
-struct StatusBadge: View {
-    let badge: AttentionBadge
+// Marks the accounts OMP lists without a report. A person and not a status shape, so it never reads as a quota status. Red asks the user to sign in
+// again. An account that is signed in and only has no usage data asks for nothing, so its mark is gray.
+struct ProblemBadge: View {
+    let usage: ProviderUsage
 
     var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: badge.status.symbol)
-                .font(.system(size: 10, weight: .bold))
-            Text("\(badge.count)")
-                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                .monospacedDigit()
+        if usage.disconnectedCount > 0 {
+            mark("person.crop.circle.badge.exclamationmark", count: usage.disconnectedCount, ink: StatusInk.color(for: .exhausted))
+        } else if usage.noUsageDataCount > 0 {
+            mark("person.crop.circle.badge.questionmark", count: usage.noUsageDataCount, ink: .secondary)
         }
-        .foregroundStyle(badge.status.badgeInk)
-        .padding(.horizontal, 7)
-        .frame(minWidth: 20, minHeight: 20)
-        .background(Capsule().fill(badge.status.badgeFill))
     }
-}
 
-// Marks accounts that need the user to sign in again, with their count when there are several. A person and not a status shape, so it never reads as
-// a quota status.
-struct SignInBadge: View {
-    let count: Int
-
-    var body: some View {
+    private func mark(_ symbol: String, count: Int, ink: Color) -> some View {
         HStack(spacing: 2) {
-            Image(systemName: "person.crop.circle.badge.exclamationmark")
+            Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .semibold))
             if count > 1 {
                 Text("\(count)")
@@ -148,7 +150,7 @@ struct SignInBadge: View {
                     .monospacedDigit()
             }
         }
-        .foregroundStyle(StatusInk.color(for: .exhausted))
+        .foregroundStyle(ink)
         .fixedSize()
         .accessibilityIdentifier("quotablet.sign-in-badge")
     }
@@ -168,7 +170,7 @@ private struct StripeBands: Shape {
 }
 
 // A thin bar filled to a used share. Stripes mark the fill of a stale account, as they mark its petal. A tick stands where even use would be by now,
-// so a fill that passes it is ahead of the clock.
+// so a fill that passes it is ahead of the clock. An unknown share is a hollow bar, as in the menu bar, so it never reads as an unused one.
 struct ThinBar: View {
     let used: Double?
     let color: Color
@@ -179,7 +181,11 @@ struct ThinBar: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.14))
+                if used == nil {
+                    Capsule().strokeBorder(Color.primary.opacity(0.3), lineWidth: 1)
+                } else {
+                    Capsule().fill(Color.primary.opacity(0.14))
+                }
                 if let used, used > 0 {
                     let width = max(height, proxy.size.width * min(max(used, 0), 1))
                     if isStale {
@@ -214,12 +220,15 @@ struct ProviderEmblems: View {
     let logos: ProviderLogoCatalog
     let now: Date
     let route: PanelRoute
-    // Pairs the logos and the tint with the provider page's. Nil under Reduce Motion, which cross-fades instead.
+    let pendingSignIns: Set<String>
+    let focus: FocusState<String?>.Binding
     let namespace: Namespace.ID?
-    let open: (String) -> Void
+    let actions: FrontPageActions
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered: String?
+    // The flower that the last page grew out of, which it shrinks back into.
+    @State private var lastOpened: String?
     // False while the panel is closed, so the petals unfold each time it opens.
     @State private var hasBloomed = false
 
@@ -233,13 +242,17 @@ struct ProviderEmblems: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let diameter = Self.diameter(in: proxy.size, columns: columns, rows: rows.count)
-            let width = (proxy.size.width - 2 * EmblemMetrics.inset - CGFloat(columns - 1) * EmblemMetrics.spacing) / CGFloat(columns)
+            let diameter = EmblemGrid.diameter(in: proxy.size, columns: columns, rows: rows.count)
+            let width = EmblemGrid.cellWidth(in: proxy.size, columns: columns)
             VStack(spacing: EmblemMetrics.spacing) {
                 ForEach(rows, id: \.lowerBound) { row in
                     HStack(spacing: EmblemMetrics.spacing) {
                         ForEach(row, id: \.self) { index in
-                            cell(of: details[index], diameter: diameter)
+                            let detail = details[index]
+                            cell(of: detail, diameter: diameter)
+                                .opens(
+                                    detail, at: index, now: now, isSigningIn: pendingSignIns.contains(detail.usage.provider), focus: focus, actions: actions
+                                )
                                 .frame(width: width)
                         }
                     }
@@ -247,34 +260,20 @@ struct ProviderEmblems: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .disabled(openProvider != nil)
+        .allowsHitTesting(openProvider == nil)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("quotablet.provider-emblems")
         .accessibilityHidden(openProvider != nil)
         .onAppear { hasBloomed = true }
         .onDisappear {
             hasBloomed = false
-            setHovered(nil)
+            hovered = nil
         }
-        .onChange(of: openProvider) { _, _ in setHovered(nil) }
-    }
-
-    // As large as a cell allows, up to `maxDiameter`. A cell also holds the tip badges' overhang and the caption.
-    private static func diameter(in size: CGSize, columns: Int, rows: Int) -> CGFloat {
-        let across = (size.width - 2 * EmblemMetrics.inset - CGFloat(columns - 1) * EmblemMetrics.spacing) / CGFloat(columns)
-        let down = (size.height - CGFloat(rows - 1) * EmblemMetrics.spacing) / CGFloat(rows)
-            - EmblemMetrics.captionGap - EmblemMetrics.captionHeight
-        return max(0, min(EmblemMetrics.maxDiameter, across - 2 * EmblemMetrics.tipRoom, down - 2 * EmblemMetrics.tipRoom))
-    }
-
-    // The only place `hovered` changes, so every push of the pointing hand has its pop.
-    private func setHovered(_ provider: String?) {
-        guard provider != hovered else { return }
-        if hovered == nil {
-            NSCursor.pointingHand.push()
-        } else if provider == nil {
-            NSCursor.pop()
+        .onChange(of: openProvider) { _, openProvider in
+            hovered = nil
+            if let openProvider { lastOpened = openProvider }
         }
-        hovered = provider
     }
 
     private func scale(of provider: String) -> CGFloat {
@@ -285,8 +284,9 @@ struct ProviderEmblems: View {
     private func cell(of detail: ProviderDetail, diameter: CGFloat) -> some View {
         let provider = detail.usage.provider
         let isLifted = hovered == provider && openProvider == nil
+        let travels = provider == openProvider ?? lastOpened
         return Button {
-            open(provider)
+            actions.open(provider)
         } label: {
             VStack(spacing: EmblemMetrics.captionGap) {
                 ProviderEmblem(
@@ -294,32 +294,31 @@ struct ProviderEmblems: View {
                     logos: logos,
                     diameter: diameter,
                     hasBloomed: hasBloomed || reduceMotion,
+                    isLit: isLifted,
                     pairsWithPage: openProvider == nil,
                     namespace: namespace
                 )
-                .brightness(isLifted ? PetalLook.liftBrightness : 0)
                 .padding(EmblemMetrics.tipRoom)
+                // Only the flower grows into the page. A caption that swelled with it would cross the page's rows.
+                .scaleEffect(scale(of: provider) * (isLifted && !reduceMotion ? PetalLook.liftScale : 1))
+                .animation(travels ? PageChange.travel : PageChange.text(showing: openProvider == nil)) { $0.opacity(openProvider == nil ? 1 : 0) }
                 EmblemCaption(detail: detail, now: now)
                     .frame(height: EmblemMetrics.captionHeight, alignment: .top)
+                    .pageText(openProvider == nil)
             }
             .contentShape(Rectangle())
+            // Around the label a focus ring would be a hard rectangle that cuts the caption.
+            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 14, style: .continuous).inset(by: -3))
         }
-        .buttonStyle(.plain)
-        .scaleEffect(scale(of: provider) * (isLifted ? PetalLook.liftScale : 1))
+        .buttonStyle(PictureButtonStyle())
         .animation(.easeOut(duration: 0.12), value: isLifted)
-        .opacity(openProvider == nil ? 1 : 0)
-        .allowsHitTesting(openProvider == nil)
         .onHover { inside in
             if inside {
-                setHovered(provider)
+                hovered = provider
             } else if hovered == provider {
-                setHovered(nil)
+                hovered = nil
             }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(detail.emblemAccessibilityLabel(now: now))
-        .accessibilityHint("Shows accounts")
-        .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("quotablet.emblem.\(provider)")
     }
 }
@@ -330,6 +329,7 @@ private struct ProviderEmblem: View {
     let logos: ProviderLogoCatalog
     let diameter: CGFloat
     let hasBloomed: Bool
+    let isLit: Bool
     // While the front page shows, stand-ins here pair with the page's logo and tint, so the page grows out of this emblem and shrinks back into it.
     let pairsWithPage: Bool
     let namespace: Namespace.ID?
@@ -338,7 +338,10 @@ private struct ProviderEmblem: View {
         let provider = detail.usage.provider
         let tone = ProviderTone.tone(for: provider)
         let petals = Petal.emblem(of: detail)
-        PetalFlower(petals: petals, tone: tone, diameter: diameter, hasBloomed: hasBloomed) {
+        let showsFigures = EmblemGrid.showsFigures(petalCount: petals.count, diameter: diameter)
+        PetalFlower(
+            petals: petals, tone: tone, diameter: diameter, hasBloomed: hasBloomed, isLit: isLit, showsFigures: showsFigures, hidesFigures: !pairsWithPage
+        ) {
             ZStack {
                 // A flower's logo needs a disc to stand on. A wreath leaves it the room.
                 if petals.count > 1 {
@@ -349,7 +352,8 @@ private struct ProviderEmblem: View {
                         .shadow(color: .black.opacity(0.18), radius: 2.5, y: 1)
                         .frame(width: disc, height: disc)
                 }
-                ProviderMark(provider: provider, logos: logos, height: diameter * (petals.count > 1 ? 0.13 : 0.22), maxWidth: diameter * (petals.count > 1 ? 0.19 : 0.30))
+                let logo = petals.count == 1 ? EmblemMetrics.wreathLogo : EmblemMetrics.flowerLogo
+                ProviderMark(provider: provider, logos: logos, height: diameter * logo.height, maxWidth: diameter * logo.width)
                     .overlay {
                         if pairsWithPage {
                             Color.clear.paired(PanelHero.logo(provider), in: namespace)
@@ -380,122 +384,159 @@ private struct EmblemCaption: View {
                     .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize()
-                if detail.usage.problemCount > 0 {
-                    SignInBadge(count: detail.usage.problemCount)
-                }
+                ProblemBadge(usage: detail.usage)
             }
-            if let outlook = ProviderOutlook(detail, now: now) {
-                HStack(spacing: 3) {
-                    if outlook.status != .ok {
-                        Image(systemName: outlook.status.symbol)
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    Text(outlook.text(now: now))
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .foregroundStyle(outlook.status == .ok ? Color.secondary : StatusInk.color(for: outlook.status))
-                .fixedSize()
-            }
+            OutlookLine(outlook: ProviderOutlook(detail, now: now), now: now)
         }
     }
 }
 
-struct ProviderList: View {
-    let providers: [ProviderUsage]
-    let logos: ProviderLogoCatalog
-    let route: PanelRoute
-    let namespace: Namespace.ID?
-    let open: (String) -> Void
+// The most urgent thing to know about a provider's accounts, with its symbol. A line too long for its place leaves out the name of the limit, and then
+// shrinks a little, so it never runs into the next provider's.
+private struct OutlookLine: View {
+    // Fixed, so a line that shrank stays level with the one beside it.
+    private static let height: CGFloat = 14
 
-    private var isOpen: Bool { route != .flower }
+    let outlook: ProviderOutlook?
+    let now: Date
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 8) {
-                ForEach(providers, id: \.provider) { usage in
-                    ProviderRow(
-                        usage: usage,
-                        color: ProviderTone.tone(for: usage.provider).solid,
-                        logos: logos,
-                        isOpen: isOpen,
-                        namespace: namespace,
-                        open: { open(usage.provider) }
-                    )
+        if let outlook {
+            let text = outlook.text(now: now)
+            let short = outlook.shortText(now: now) ?? text
+            ViewThatFits(in: .horizontal) {
+                line(text, status: outlook.status)
+                line(short, status: outlook.status)
+                line(short, status: outlook.status).minimumScaleFactor(0.8)
+            }
+            .frame(height: Self.height)
+        }
+    }
+
+    private func line(_ text: String, status: AccountStatus) -> some View {
+        HStack(spacing: 3) {
+            if status != .ok {
+                Image(systemName: status.symbol)
+                    .font(.system(size: 9, weight: .bold))
+            }
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+        }
+        .lineLimit(1)
+        .foregroundStyle(status == .ok ? Color.secondary : StatusInk.color(for: status))
+    }
+}
+
+// The front page's rows, for more providers than flowers have room for. Each says what a flower's caption says.
+struct ProviderList: View {
+    let details: [ProviderDetail]
+    let logos: ProviderLogoCatalog
+    let now: Date
+    let route: PanelRoute
+    let pendingSignIns: Set<String>
+    let focus: FocusState<String?>.Binding
+    let namespace: Namespace.ID?
+    let actions: FrontPageActions
+
+    var body: some View {
+        PanelScroll {
+            VStack(spacing: RowMetrics.spacing) {
+                ForEach(Array(details.enumerated()), id: \.element.usage.provider) { index, detail in
+                    let provider = detail.usage.provider
+                    let tone = ProviderTone.tone(for: provider)
+                    Button { actions.open(provider) } label: {
+                        ProviderRow(detail: detail, tone: tone, logos: logos, now: now, pairsWithPage: route == .flower, namespace: namespace)
+                    }
+                    .buttonStyle(ProviderRowStyle(color: tone.solid))
+                    .opens(detail, at: index, now: now, isSigningIn: pendingSignIns.contains(provider), focus: focus, actions: actions)
+                    .accessibilityIdentifier("quotablet.provider-row.\(provider)")
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.vertical, 10)
         }
-        .opacity(isOpen ? 0 : 1)
-        .allowsHitTesting(!isOpen)
-        .accessibilityHidden(isOpen)
+        .frontPageOnly(route)
         .accessibilityIdentifier("quotablet.provider-list")
     }
 }
 
-private struct ProviderRow: View {
-    let usage: ProviderUsage
+private enum RowMetrics {
+    // Ten rows fit the panel without scrolling.
+    static let height: CGFloat = 42
+    static let spacing: CGFloat = 4
+    static let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    static let logo: CGFloat = 22
+    static let bar: CGFloat = 96
+}
+
+// A row answers the pointer and the press with more of its provider's color behind it. The plate of the panel's other buttons lies over their labels, and
+// here it would tint the provider's logo.
+private struct ProviderRowStyle: ButtonStyle {
     let color: Color
-    let logos: ProviderLogoCatalog
-    let isOpen: Bool
-    let namespace: Namespace.ID?
-    let open: () -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        ProviderRowPlate(configuration: configuration, color: color)
+    }
+}
+
+private struct ProviderRowPlate: View {
+    let configuration: ButtonStyleConfiguration
+    let color: Color
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: open) {
-            VStack(spacing: 9) {
-                HStack(spacing: 10) {
-                    ProviderMark(provider: usage.provider, logos: logos, height: 18)
-                        .overlay {
-                            if !isOpen {
-                                Color.clear.paired(PanelHero.logo(usage.provider), in: namespace)
-                            }
-                        }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(ProviderRegistry.displayName(for: usage.provider))
-                            .font(.system(size: 14, weight: .semibold, design: .rounded))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(usage.accountsLine)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 8)
-                    if let badge = usage.attention.badge {
-                        StatusBadge(badge: badge)
-                    }
-                    if usage.problemCount > 0 {
-                        SignInBadge(count: usage.problemCount)
-                    }
-                    Text(usage.usedText)
-                        .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
+        configuration.label
+            .background(RowMetrics.shape.fill(color.opacity(configuration.isPressed ? 0.3 : isHovered ? 0.2 : 0.1)))
+            .contentShape([.interaction, .focusEffect], RowMetrics.shape)
+            .answersHover($isHovered)
+    }
+}
+
+private struct ProviderRow: View {
+    let detail: ProviderDetail
+    let tone: ProviderTone
+    let logos: ProviderLogoCatalog
+    let now: Date
+    // The page grows out of the row, as it does out of an emblem.
+    let pairsWithPage: Bool
+    let namespace: Namespace.ID?
+
+    var body: some View {
+        let usage = detail.usage
+        HStack(spacing: 10) {
+            ProviderMark(provider: usage.provider, logos: logos, height: 18, maxWidth: RowMetrics.logo)
+                .frame(width: RowMetrics.logo)
+                .overlay { counterpart(PanelHero.logo(usage.provider)) }
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(ProviderRegistry.displayName(for: usage.provider))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .lineLimit(1)
-                        .fixedSize()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .truncationMode(.middle)
+                    ProblemBadge(usage: usage)
                 }
-                ThinBar(used: usage.usedFraction, color: color, height: 5, isStale: usage.isStale)
+                OutlookLine(outlook: ProviderOutlook(detail, now: now), now: now)
             }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(color.opacity(isHovered ? 0.2 : 0.1)))
-            .overlay {
-                if !isOpen {
-                    Color.clear.paired(PanelHero.tint(usage.provider), in: namespace)
-                }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(UsageFormatting.usedPercent(usage.usedFraction))
+                    .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
+                ThinBar(used: usage.usedFraction, color: tone.line, isStale: usage.isStale)
+                    .frame(width: RowMetrics.bar)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(usage.petalAccessibilityLabel)
-        .accessibilityHint("Shows accounts")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("quotablet.provider-row.\(usage.provider)")
+        .padding(.horizontal, 12)
+        .frame(height: RowMetrics.height)
+        .overlay { counterpart(PanelHero.tint(usage.provider)) }
+    }
+
+    @ViewBuilder
+    private func counterpart(_ id: String) -> some View {
+        if pairsWithPage {
+            Color.clear.paired(id, in: namespace)
+        }
     }
 }

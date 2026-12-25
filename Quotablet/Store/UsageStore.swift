@@ -1,4 +1,5 @@
 import Foundation
+import notify
 import Observation
 
 enum UsagePolicy {
@@ -18,6 +19,11 @@ final class UsageStore {
         var antigravity: String?
     }
 
+    enum SavedFile {
+        case settings
+        case snapshot
+    }
+
     private enum RefreshState {
         case idle
         case running(id: UUID, task: Task<RefreshOutcome, Never>)
@@ -25,12 +31,13 @@ final class UsageStore {
         case stopped
     }
 
-
     private(set) var snapshot: UsageSnapshot?
     private(set) var snapshotOrigin: UsageSnapshotOrigin?
     private(set) var lastError: OMPClientError?
     private(set) var antigravityError: AntigravityClientError?
-    private(set) var persistenceWarning = false
+    // What could not be written last time. The notice goes away once it can.
+    private(set) var unsaved: Set<SavedFile> = []
+    var persistenceWarning: Bool { !unsaved.isEmpty }
     private(set) var executablePath: String?
     private(set) var antigravityExecutablePath: String?
     private(set) var hiddenMenuBarProviders: Set<String> = []
@@ -45,8 +52,10 @@ final class UsageStore {
     private(set) var histories: [String: HistoryState] = [:]
     // The saved reset the user is about to use. One account at a time.
     private(set) var resetStage: ResetStage?
-    // Why the last sign-in did not open.
-    private(set) var signInError: String?
+    // The sign-ins that are open in a terminal, by provider id.
+    private(set) var pendingSignIns: [String: PendingSignIn] = [:]
+    private(set) var signInFailure: SignInFailure?
+    private(set) var lastHello: HelloResult?
     private(set) var logos = ProviderLogoCatalog.bundled
     private(set) var revealsIdentifiers = true
     private(set) var presentationDate = Date()
@@ -69,12 +78,17 @@ final class UsageStore {
         try await OMPClient().spendReset(target, configuration: configuration)
     }
     @ObservationIgnored var signInOpener: @MainActor (SignInCommand) -> Bool = { $0.open() }
+    // The providers whose sign-in scripts are listened to. One registration serves every later sign-in of the same provider.
+    @ObservationIgnored private var heardProviders: Set<String> = []
     @ObservationIgnored var alertDelivery: any AlertDelivery = SilentAlertDelivery()
     @ObservationIgnored private var alertTracker = UsageAlertTracker()
     // The last hello sent for each provider, so a cached report cannot ask for another one straight away.
     @ObservationIgnored private var helloAttempts: [String: Date] = [:]
+    // The hellos under way. A refresh does not wait for them, because each can take a minute.
+    @ObservationIgnored private(set) var helloTask: Task<Void, Never>?
     // The weekly reset time last seen for each account, so a refresh can tell a new week from the same one.
-    @ObservationIgnored private var weeklyResets: [String: Date] = [:]
+    @ObservationIgnored private var weeklyResets: [Int: Date] = [:]
+    @ObservationIgnored private var weeklyAccounts = AccountMemory()
     private var refreshState = RefreshState.idle
     @ObservationIgnored private let schedulerInterval: Duration
     @ObservationIgnored private var schedulerTask: Task<Void, Never>?
@@ -122,7 +136,7 @@ final class UsageStore {
     }
 
     func menuBarAccessibilityLabel(now: Date) -> String {
-        let age = freshness(fetchedAt: snapshot?.oldestReportFetchedAt).displayLabel(now: now)
+        let age = collectionStatus(now: now).spoken(now: now)
         let providers = snapshot?.providerUsage(now: now) ?? []
         let shown = shownInMenuBar(providers)
         guard !shown.isEmpty else {
@@ -131,26 +145,24 @@ final class UsageStore {
             return "Quotablet. \(reason) \(age)"
         }
         let lead = menuBarStyle == .summary ? shown.map(\.readiness).reduce(.none, +).phrase.map { "\($0). " } ?? "" : ""
-        return "\(lead)\(shown.spokenSummary). \(age)"
+        return "\(lead)\(shown.menuBarSentence(now: now)). \(age)"
     }
 
     private func shownInMenuBar(_ providers: [ProviderUsage]) -> [ProviderUsage] {
         providers.filter { !hiddenMenuBarProviders.contains($0.provider) }
     }
 
-    // The header names the age of the oldest report, or of the snapshot itself when it holds no report.
-    var collectionStatus: CollectionStatus {
-        guard let snapshot, let snapshotOrigin else { return .noSnapshot(refreshStatus) }
-        return .snapshot(snapshotOrigin, dataDate: snapshot.oldestReportFetchedAt ?? snapshot.generatedAt, refresh: refreshStatus)
-    }
-
-    private var refreshStatus: UsageRefreshStatus {
-        if isRefreshing { return .refreshing }
-        return (lastError != nil || antigravityError != nil) ? .failed : .idle
-    }
-
-    private func freshness(fetchedAt: Date?) -> UsageFreshness {
-        UsageFreshness(origin: snapshotOrigin, fetchedAt: fetchedAt, refreshStatus: refreshStatus)
+    // What the header says about the data on screen, or a provider's page about that provider's.
+    func collectionStatus(of provider: String? = nil, now: Date) -> CollectionStatus {
+        let hasFailed = lastError != nil || antigravityError != nil
+        // An answer without accounts leaves nothing to date once a refresh has failed.
+        guard let snapshot, let snapshotOrigin, !snapshot.isEmpty || !hasFailed else {
+            return .noSnapshot(isRefreshing ? .refreshing : hasFailed ? .failed : .idle)
+        }
+        return CollectionStatus(
+            snapshot, origin: snapshotOrigin, isRefreshing: isRefreshing, ompFailed: lastError != nil, antigravityFailed: antigravityError != nil,
+            provider: provider, now: now
+        )
     }
 
     func start() async {
@@ -215,7 +227,7 @@ final class UsageStore {
             let agyConfiguration = CLIConfiguration(executablePath: antigravityExecutablePath)
             let fetcher = self.fetcher
             let antigravityFetcher = self.antigravityFetcher
-            let task = Task.detached(priority: .utility) { () -> RefreshOutcome in
+            let task = Task.detached(priority: .utility) { [weak self] () -> RefreshOutcome in
                 if let antigravityFetcher {
                     async let ompResult: Result<UsageSnapshot, OMPClientError> = {
                         do {
@@ -235,7 +247,9 @@ final class UsageStore {
                             return .failure(.invalidResponse)
                         }
                     }()
-                    return RefreshOutcome(omp: await ompResult, antigravity: await agyResult)
+                    let omp = await ompResult
+                    await self?.showEarly(omp, for: id)
+                    return RefreshOutcome(omp: omp, antigravity: await agyResult)
                 } else {
                     let ompResult: Result<UsageSnapshot, OMPClientError>
                     do {
@@ -294,15 +308,29 @@ final class UsageStore {
         }
     }
 
-    // The user can turn every alert off while macOS still asks.
+    func turnOffAlerts() async {
+        guard !isShuttingDown, !alertKinds.isEmpty else { return }
+        alertKinds = []
+        alertsAreBlocked = false
+        await persistSettings()
+    }
+
+    // The user comes back to the panel from a terminal or from System Settings, so what they may have done there is looked up.
+    func panelOpened() async {
+        if !pendingSignIns.isEmpty { Task { await refresh() } }
+        await checkAlertPermission()
+    }
+
+    // The user can turn every alert off while macOS still asks. macOS prompts only the first time, so asking again says what holds now.
     private func checkAlertPermission() async {
+        guard !alertKinds.isEmpty else { return }
         let isAllowed = await alertDelivery.authorize()
         alertsAreBlocked = !isAllowed && !alertKinds.isEmpty
     }
 
     // Loads what OMP recorded of a provider, unless a recent load already has it.
     func loadHistory(of provider: String) async {
-        guard !isShuttingDown, provider.lowercased() != ProviderRegistry.antigravityID else { return }
+        guard !isShuttingDown, ProviderRegistry.tool(for: provider) == .omp else { return }
         switch histories[provider] {
         case .loading?: return
         case .loaded(let history)? where Date().timeIntervalSince(history.loadedAt) < Self.historyLifetime: return
@@ -317,23 +345,48 @@ final class UsageStore {
         }
     }
 
-    // Opens the account's sign-in in a terminal window. The account shows again after the next refresh.
+    // Opens the account's sign-in in a terminal window. One is enough: while it is open, `settleSignIn` asks whether it is done.
     func signIn(to provider: String) {
-        guard !isShuttingDown else { return }
-        signInError = nil
+        guard !isShuttingDown, pendingSignIns[provider] == nil else { return }
+        signInFailure = nil
         do {
             let command = try SignInCommand(
                 provider: provider,
                 omp: CLIConfiguration(executablePath: executablePath),
                 antigravity: CLIConfiguration(executablePath: antigravityExecutablePath)
             )
-            guard let command, signInOpener(command) else {
-                signInError = "The sign-in could not be opened in a terminal."
+            guard let command else {
+                signInFailure = SignInFailure(provider: provider, reason: "Quotablet passes only plain provider names to a terminal.", command: nil)
                 return
             }
+            guard signInOpener(command) else {
+                signInFailure = SignInFailure(provider: provider, reason: "No terminal opened.", command: command)
+                return
+            }
+            pendingSignIns[provider] = PendingSignIn(signedOut: snapshot?.signedOutCount(of: provider) ?? 0)
+            listenForEnd(of: command)
         } catch {
-            signInError = error.localizedDescription
+            signInFailure = SignInFailure(provider: provider, reason: error.localizedDescription, command: nil, isToolMissing: true)
         }
+    }
+
+    private func listenForEnd(of command: SignInCommand) {
+        let provider = command.provider
+        guard heardProviders.insert(provider).inserted else { return }
+        var token: Int32 = 0
+        notify_register_dispatch(command.endedNotification, &token, .main) { [weak self] _ in
+            guard let self else { return }
+            Task { await self.settleSignIn(to: provider) }
+        }
+    }
+
+    // The sign-in is over, so the next report settles it: either the account is back, or its button opens a terminal again.
+    func settleSignIn(to provider: String) async {
+        // A refresh already under way can have read the account before the sign-in ended, so it does not count.
+        if isRefreshing { await refresh() }
+        guard pendingSignIns[provider] != nil else { return }
+        pendingSignIns[provider]?.isOver = true
+        await refresh()
     }
 
     // Asks OMP which saved reset the account could use. Nothing is spent until `spendOfferedReset`.
@@ -345,14 +398,21 @@ final class UsageStore {
         do {
             let logins = try await savedResetLoader(request.provider, CLIConfiguration(executablePath: executablePath))
             guard let login = request.login(among: logins) else {
-                throw SavedResetError.refused("OMP does not say which login \(request.accountName) is, so Quotablet used nothing.")
+                throw SavedResetError.refused("OMP lists no login that clearly matches \(request.accountName). No reset was used.")
             }
-            stage = .offered(request, try login.offer.get())
+            stage = .offered(request.knowing(login), try login.offer.get())
+        } catch SavedResetError.refused(let message) {
+            stage = .finished(request, message: message, isBack: false)
+        } catch OMPClientError.timedOut {
+            stage = .finished(request, message: "OMP did not answer in time. No reset was used.", isBack: false)
         } catch {
-            stage = .finished(request, message: error.localizedDescription, didReset: false)
+            stage = .finished(request, message: "\(error.localizedDescription) No reset was used.", isBack: false)
         }
         // The user can leave while OMP looks.
-        if resetStage == .looking(request) { resetStage = stage }
+        guard resetStage == .looking(request) else { return }
+        resetStage = stage
+        // A report that came in meanwhile can show the account ready.
+        if let snapshot { updateReset(from: snapshot) }
     }
 
     // Spends the reset on offer. The stage moves on before the first await, so a second click finds nothing to spend.
@@ -361,12 +421,17 @@ final class UsageStore {
         resetStage = .spending(request)
         do {
             try await resetSpender(offer.target, CLIConfiguration(executablePath: executablePath))
-            resetStage = .finished(request, message: "\(request.accountName) was reset.", didReset: true)
+            resetStage = .finished(request, message: "\(request.accountName) was reset.", isBack: true)
         } catch SavedResetError.refused(let message) {
-            resetStage = .finished(request, message: message, didReset: false)
+            resetStage = .finished(request, message: message, isBack: false)
+        } catch let error as OMPClientError where error.isBeforeLaunch {
+            resetStage = .finished(request, message: "\(error.localizedDescription) No reset was used.", isBack: false)
         } catch {
-            // OMP may have spent it before the error, so the text makes no claim either way.
-            resetStage = .finished(request, message: "\(error.localizedDescription) Check the account before you try again.", didReset: false)
+            // OMP may have spent it before the error, so the text makes no claim either way and asks for a look first.
+            let cause = error as? OMPClientError == .timedOut ? "OMP did not answer in time, so this reset" : "\(error.localizedDescription) This reset"
+            resetStage = .finished(
+                request, message: "\(cause) may already be used. Check \(request.accountName) before you use another.", isBack: false
+            )
         }
         // A refresh already under way can have read the account before the reset, so it does not count.
         if isRefreshing { await refresh() }
@@ -406,7 +471,8 @@ final class UsageStore {
         case .idle:
             var requested = currentPaths
             mutate(&requested)
-            guard requested != currentPaths else { return }
+            // The user chose the same file again, which can be back by now.
+            guard requested != currentPaths else { return await refresh() }
             changeID = UUID()
             activeTask = nil
             refreshState = .reconfiguring(id: changeID, task: nil, requestedPaths: requested)
@@ -425,6 +491,8 @@ final class UsageStore {
         while case .reconfiguring(let currentID, _, let requestedPaths) = refreshState, currentID == changeID {
             executablePath = requestedPaths.omp
             antigravityExecutablePath = requestedPaths.antigravity
+            // A sign-in that failed did so with the tool at the old path.
+            signInFailure = nil
             await persistSettings()
             guard !isShuttingDown,
                   case .reconfiguring(let latestID, _, let latestPaths) = refreshState,
@@ -462,11 +530,13 @@ final class UsageStore {
         }
         refreshState = .stopped
         activeTask?.cancel()
+        helloTask?.cancel()
 
-        let task = Task { @MainActor [persistence] in
+        let task = Task { @MainActor [persistence, helloTask] in
             if let clockTask { await clockTask.value }
             if let scheduledTask { await scheduledTask.value }
             if let activeTask { _ = await activeTask.value }
+            if let helloTask { await helloTask.value }
             await persistence.flush()
         }
         shutdownTask = task
@@ -482,15 +552,9 @@ final class UsageStore {
         guard let antigravity = outcome.antigravity else {
             switch outcome.omp {
             case .success(let snapshot):
-                self.snapshot = snapshot
-                snapshotOrigin = .live
                 lastError = nil
                 antigravityError = nil
-                if !(await persistence.save(snapshot: snapshot)) {
-                    persistenceWarning = true
-                }
-                await raiseAlerts(for: snapshot, now: now)
-                await startNewWeeks(in: snapshot, now: now)
+                await publish(snapshot, from: [.omp, .antigravity], now: now)
             case .failure(let error):
                 guard error != .cancelled else { return }
                 lastError = error
@@ -502,51 +566,115 @@ final class UsageStore {
         if case .failure(.cancelled) = antigravity { return }
 
         let nextSnapshot: UsageSnapshot?
+        let answered: Set<UsageTool>
         switch (outcome.omp, antigravity) {
         case (.success(let ompSnapshot), .success(let agySnapshot)):
             nextSnapshot = agySnapshot.isEmpty ? ompSnapshot : UsageSnapshot.merging([ompSnapshot, agySnapshot])
-            lastError = nil
-            antigravityError = nil
-        case (.success(let ompSnapshot), .failure(.executableNotFound)):
-            nextSnapshot = ompSnapshot
+            answered = [.omp, .antigravity]
             lastError = nil
             antigravityError = nil
         case (.success(let ompSnapshot), .failure(let agyError)):
-            let cachedAgy = self.snapshot?.filteringProviders { $0.lowercased() == ProviderRegistry.antigravityID }
+            let cachedAgy = self.snapshot?.filteringProviders(Self.isAntigravity)
             if let cachedAgy, !cachedAgy.isEmpty {
                 nextSnapshot = UsageSnapshot.merging([ompSnapshot, cachedAgy])
             } else {
                 nextSnapshot = ompSnapshot
             }
+            answered = [.omp]
             lastError = nil
-            antigravityError = agyError
-        case (.failure(.executableNotFound), .success(let agySnapshot)):
-            nextSnapshot = agySnapshot
-            lastError = nil
-            antigravityError = nil
+            antigravityError = Self.reported(agyError, beside: nextSnapshot)
         case (.failure(let ompError), .success(let agySnapshot)):
-            let cachedOMP = self.snapshot?.filteringProviders { $0.lowercased() != ProviderRegistry.antigravityID }
+            let cachedOMP = self.snapshot?.filteringProviders { !Self.isAntigravity($0) }
             if let cachedOMP, !cachedOMP.isEmpty {
                 nextSnapshot = agySnapshot.isEmpty ? cachedOMP : UsageSnapshot.merging([cachedOMP, agySnapshot])
             } else {
                 nextSnapshot = agySnapshot
             }
-            lastError = ompError
+            answered = [.antigravity]
+            lastError = Self.reported(ompError, beside: nextSnapshot)
             antigravityError = nil
         case (.failure(let ompError), .failure(let agyError)):
             nextSnapshot = nil
-            lastError = ompError
-            antigravityError = agyError == .executableNotFound ? nil : agyError
+            answered = []
+            lastError = Self.reported(ompError, beside: snapshot)
+            antigravityError = Self.reported(agyError, beside: snapshot)
         }
 
-        if let nextSnapshot {
-            self.snapshot = nextSnapshot
-            snapshotOrigin = .live
-            if !(await persistence.save(snapshot: nextSnapshot)) {
-                persistenceWarning = true
-            }
-            await raiseAlerts(for: nextSnapshot, now: now)
-            await startNewWeeks(in: nextSnapshot, now: now)
+        if let nextSnapshot { await publish(nextSnapshot, from: answered, now: now) }
+    }
+
+    nonisolated private static func isAntigravity(_ provider: String) -> Bool { ProviderRegistry.tool(for: provider) == .antigravity }
+
+    // A missing OMP is no error for someone who only uses Antigravity: the panel has accounts to show, and none of them came from OMP.
+    private static func reported(_ error: OMPClientError, beside snapshot: UsageSnapshot?) -> OMPClientError? {
+        guard error == .executableNotFound, let snapshot, !snapshot.isEmpty else { return error }
+        return snapshot.filteringProviders { !isAntigravity($0) }.isEmpty ? nil : error
+    }
+
+    // Most people never had the Antigravity CLI, so its absence is an error only once one of its accounts is on the panel.
+    private static func reported(_ error: AntigravityClientError, beside snapshot: UsageSnapshot?) -> AntigravityClientError? {
+        guard error == .executableNotFound else { return error }
+        return snapshot?.filteringProviders(isAntigravity).isEmpty == false ? error : nil
+    }
+
+    // What every refresh that brought data does once. A tool that did not answer has its last reports in the snapshot, and those settle nothing.
+    private func publish(_ snapshot: UsageSnapshot, from tools: Set<UsageTool>, now: Date) async {
+        // Numbered before anything names an account, so the panel, the alerts and the saved file agree.
+        let snapshot = snapshot.numbered(after: self.snapshot)
+        show(snapshot)
+        func hasAnswer(about provider: String) -> Bool { tools.contains(ProviderRegistry.tool(for: provider)) }
+        // The message is about one click, and the data on screen is newer than it.
+        if let signInFailure, hasAnswer(about: signInFailure.provider) { self.signInFailure = nil }
+        // An account that is back needs no terminal any more, and one that is still signed out after its sign-in ended needs a new one.
+        pendingSignIns = pendingSignIns.filter { provider, signIn in
+            !hasAnswer(about: provider) || (!signIn.isOver && snapshot.signedOutCount(of: provider) >= signIn.signedOut)
+        }
+        note(.snapshot, didSave: await persistence.save(snapshot: snapshot))
+        if unsaved.contains(.settings) { await persistSettings() }
+        await raiseAlerts(for: snapshot, now: now)
+        startNewWeeks(in: snapshot, now: now)
+    }
+
+    private func show(_ snapshot: UsageSnapshot) {
+        self.snapshot = snapshot
+        snapshotOrigin = .live
+        updateReset(from: snapshot)
+    }
+
+    // OMP can answer long before the Antigravity CLI does, so its reports show at once beside the last ones of Antigravity. Errors, alerts, hellos and
+    // the save wait for `accept`, so each of them still happens once for a refresh.
+    private func showEarly(_ omp: Result<UsageSnapshot, OMPClientError>, for id: UUID) {
+        guard case .running(let activeID, _) = refreshState, activeID == id, case .success(let fresh) = omp else { return }
+        lastError = nil
+        presentationDate = Date()
+        let old = snapshot?.filteringProviders(Self.isAntigravity)
+        show((old.flatMap { $0.isEmpty ? nil : UsageSnapshot.merging([fresh, $0]) } ?? fresh).numbered(after: snapshot))
+    }
+
+    // An offer stands on its account being out. Once a report shows it has room, a spend could only waste the reset, and while it is out the card
+    // follows the newest reset time.
+    private func updateReset(from snapshot: UsageSnapshot) {
+        let request: ResetRequest
+        switch resetStage {
+        case .looking(let asked)?, .offered(let asked, _)?: request = asked
+        case .spending?, .finished?, nil: return
+        }
+        let detail = snapshot.providerDetail(of: request.provider, now: presentationDate)
+        let account = detail?.accounts.first { $0.number == request.number }
+        // The card names the account by its number. Once OMP does not list it any more, another one can take the number over, and then the card would name one
+        // account and spend the reset of the other.
+        guard
+            let facts = account?.report.facts ?? detail?.problems.first(where: { $0.number == request.number })?.problem.facts, request.isAbout(facts)
+        else {
+            resetStage = .finished(request, message: "The accounts changed meanwhile. No reset was used.", isBack: false)
+            return
+        }
+        guard case .offered(_, let offer)? = resetStage, let detail, let account else { return }
+        switch account.report.availability {
+        case .out: resetStage = .offered(ResetRequest(account: account, of: detail, knowing: request.facts), offer)
+        case .ready: resetStage = .finished(request, message: "\(request.accountName) is back on its own. No reset was used.", isBack: true)
+        // A report without figures takes nothing back of what the last one said.
+        case .unknown: break
         }
     }
 
@@ -566,22 +694,25 @@ final class UsageStore {
             menuBarStyle: menuBarStyle,
             alertKinds: alertKinds
         )
-        if !(await persistence.save(settings: settings)) {
-            persistenceWarning = true
-        }
+        note(.settings, didSave: await persistence.save(settings: settings))
+    }
+
+    private func note(_ file: SavedFile, didSave: Bool) {
+        if didSave { unsaved.remove(file) } else { unsaved.insert(file) }
     }
 
     // Sends one hello per provider whose account has just moved into a new week and has not used it yet. One provider answers one hello,
     // so a cooldown keeps several accounts that roll together from asking for several, and OMP decides which account spends it.
-    private func startNewWeeks(in snapshot: UsageSnapshot, now: Date) async {
+    private func startNewWeeks(in snapshot: UsageSnapshot, now: Date) {
         guard startsIdleWindows else { return }
-        let configuration = CLIConfiguration(executablePath: executablePath)
+        let keys = weeklyAccounts.keys(for: snapshot)
+        var due: [String] = []
         for usage in snapshot.providerUsage(now: now) {
-            guard usage.provider.lowercased() != ProviderRegistry.antigravityID else { continue }
+            guard ProviderRegistry.tool(for: usage.provider) == .omp else { continue }
             guard let detail = snapshot.providerDetail(of: usage.provider, now: now) else { continue }
             var rolledOver = false
             for account in detail.accounts {
-                let key = account.report.trackingKey
+                guard let key = keys[account.report.id] else { continue }
                 if account.startsNewWeek(after: weeklyResets[key]) {
                     rolledOver = true
                 }
@@ -592,18 +723,28 @@ final class UsageStore {
             guard rolledOver else { continue }
             if let last = helloAttempts[usage.provider], now.timeIntervalSince(last) < Self.helloRetryInterval { continue }
             helloAttempts[usage.provider] = now
-            try? await helloSender(usage.provider, configuration)
+            due.append(usage.provider)
+        }
+        guard !due.isEmpty else { return }
+        let configuration = CLIConfiguration(executablePath: executablePath)
+        helloTask = Task {
+            for provider in due where !isShuttingDown {
+                do {
+                    try await helloSender(provider, configuration)
+                    lastHello = HelloResult(provider: provider, at: now, hasFailed: false)
+                } catch {
+                    lastHello = HelloResult(provider: provider, at: now, hasFailed: true)
+                }
+            }
         }
     }
 
     // Remembers the weekly cycle each account is in, so the next refresh can tell a new week from the same one.
     private func recordWeeklyResets(in snapshot: UsageSnapshot, now: Date) {
-        for usage in snapshot.providerUsage(now: now) {
-            guard let detail = snapshot.providerDetail(of: usage.provider, now: now) else { continue }
-            for account in detail.accounts {
-                guard let reset = account.weeklyWindow?.resetsAt else { continue }
-                weeklyResets[account.report.trackingKey] = reset
-            }
+        let keys = weeklyAccounts.keys(for: snapshot)
+        for account in snapshot.providerDetails(now: now).flatMap(\.accounts) {
+            guard let key = keys[account.report.id], let reset = account.weeklyWindow?.resetsAt else { continue }
+            weeklyResets[key] = reset
         }
     }
 

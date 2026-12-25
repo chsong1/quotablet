@@ -154,6 +154,8 @@ struct SourceAccountIdentity: Codable, Equatable, Sendable {
     let accountID: String?
     let organizationID: String?
     let projectID: String?
+    // OMP's numbers of the logins behind the account. An older OMP gives none, and a snapshot saved before they were read has none.
+    var loginIDs: [Int]?
 
     func stableIdentity(provider: String) -> StableAccountIdentity? {
         guard let accountID, !accountID.allSatisfy(\.isWhitespace) else { return nil }
@@ -321,7 +323,7 @@ struct UsageQuota: Codable, Equatable, Identifiable, Sendable {
 
     // Antigravity's native Gemini weekly limit, which stands as the provider's default capacity quota ahead of third-party buckets.
     var isAntigravityPrimary: Bool {
-        limitID == AntigravityQuotaIDs.geminiWeekly && scope?.provider.lowercased() == ProviderRegistry.antigravityID
+        limitID == AntigravityQuotaIDs.geminiWeekly && scope.map { ProviderRegistry.tool(for: $0.provider) } == .antigravity
     }
 
     // One product's use of the shared pool, such as "Cursor (Weekly)". The product draws on the pool and has no limit of its own. OMP gives the row
@@ -341,6 +343,8 @@ struct UsageQuota: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct UsageReport: Codable, Equatable, Identifiable, Sendable {
+    static let staleAfterSeconds: TimeInterval = 15 * 60
+
     let id: ReportRowID
     let provider: String
     let accountIdentity: AccountIdentity
@@ -375,7 +379,7 @@ struct UsageReport: Codable, Equatable, Identifiable, Sendable {
     }
 
     func isStale(at now: Date) -> Bool {
-        UsageFreshness(origin: nil, fetchedAt: fetchedAt, refreshStatus: .idle).isStale(at: now)
+        fetchedAt.map { now.timeIntervalSince($0) >= Self.staleAfterSeconds } ?? false
     }
 
     var asDraft: UsageReportDraft {
@@ -408,25 +412,11 @@ enum AccountProblemKind: String, Codable, Equatable, Sendable {
     // The account is signed in, but OMP returned no usage report for it.
     case noUsageData
 
-    var title: String {
-        switch self {
-        case .disconnected: "Disconnected account"
-        case .noUsageData: "Account without usage data"
-        }
-    }
-
-    var hint: String {
-        switch self {
-        case .disconnected: "Sign in again in OMP"
-        case .noUsageData: "Signed in, but OMP returned no usage"
-        }
-    }
-
+    // What an account's row says when nothing more is known about it.
     func hint(for provider: String) -> String {
-        guard provider.lowercased() == ProviderRegistry.antigravityID else { return hint }
-        return switch self {
-        case .disconnected: "Sign in again in Antigravity CLI"
-        case .noUsageData: "Signed in, but Antigravity CLI returned no usage"
+        switch self {
+        case .disconnected: "Sign in to see its usage"
+        case .noUsageData: "Signed in, but \(ProviderRegistry.tool(for: provider).name) returned no usage"
         }
     }
 }
@@ -437,6 +427,8 @@ struct AccountProblem: Codable, Equatable, Sendable {
     let kind: AccountProblemKind
     // Follows a report's label and is shown only when identifiers are revealed.
     let privateDisplayLabel: String?
+    // The ids that a report of the account carries too, so the account is known as the same one without a report. A problem saved before it existed has none.
+    var sourceAccount: SourceAccountIdentity?
     // A short cause. Only a disconnected account has one.
     let reason: String?
     // When OMP disabled the account. Only a disconnected account has one.
@@ -478,18 +470,13 @@ enum AccountStatus: Comparable, CaseIterable, Sendable {
     // Nil when there is nothing to flag.
     var label: String? {
         switch self {
-        case .exhausted: "Exhausted"
-        case .partlyExhausted: "Partly exhausted"
+        case .exhausted: "Out"
+        case .partlyExhausted: "Partly out"
         case .nearLimit: "Near limit"
         case .runsOutEarly: "Runs out early"
         case .ok: nil
         }
     }
-}
-
-struct AttentionBadge: Equatable, Sendable {
-    let status: AccountStatus
-    let count: Int
 }
 
 // How many of a provider's accounts need attention, by the status each of them takes.
@@ -501,19 +488,11 @@ struct ProviderAttention: Equatable, Sendable {
     var partlyExhaustedAccounts = 0
     var earlyAccounts = 0
 
-    // Exhausted wins, because an account that ran out matters more than ones that still work. The others share one badge.
-    var badge: AttentionBadge? {
-        if exhaustedAccounts > 0 { return AttentionBadge(status: .exhausted, count: exhaustedAccounts) }
-        let rest = partlyExhaustedAccounts + nearLimitAccounts + earlyAccounts
-        guard rest > 0 else { return nil }
-        return AttentionBadge(status: partlyExhaustedAccounts > 0 ? .partlyExhausted : nearLimitAccounts > 0 ? .nearLimit : .runsOutEarly, count: rest)
-    }
-
-    // For example "1 exhausted" and "2 near limit". Unlike the badge, speech keeps every count.
+    // For example "1 out" and "2 near limit". The line under a flower has room for the most urgent one, and speech keeps every count.
     var spokenParts: [String] {
         [
-            (exhaustedAccounts, "exhausted"),
-            (partlyExhaustedAccounts, "partly exhausted"),
+            (exhaustedAccounts, "out"),
+            (partlyExhaustedAccounts, "partly out"),
             (nearLimitAccounts, "near limit"),
             (earlyAccounts, "running out early")
         ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
@@ -550,9 +529,17 @@ struct ProviderUsage: Equatable, Sendable {
     let noUsageDataCount: Int
     // How many of the accounts can take a request now.
     var readiness = AccountReadiness.none
+    // When the first account that is out comes back. A time that has passed stays, because no report says yet that the account is back.
+    // Nil when none is out, and when OMP does not say.
+    var backAt: Date?
 
-    // What the sign-in badge counts.
     var problemCount: Int { disconnectedCount + noUsageDataCount }
+
+    // No account that says can take a request, so the used share would read as room.
+    var isOut: Bool { readiness.known > 0 && readiness.ready == 0 }
+
+    // For example "79% used". Nil when no account reports a figure.
+    var usedText: String? { usedFraction.map { "\(UsageFormatting.usedPercent($0)) used" } }
 
     // For example "5 accounts" or "1 account". When only some accounts are measured, the count says how many the figure covers: "4 of 5 accounts".
     var accountsPhrase: String {
@@ -570,16 +557,11 @@ struct ProviderUsage: Equatable, Sendable {
         return phrases
     }
 
-    // What a list row says under the provider's name, such as "4 of 5 accounts, 1 account needs sign-in". With no report it says only the problems.
-    var accountsLine: String {
-        ((accountCount > 0 ? [accountsPhrase] : []) + problemPhrases).joined(separator: ", ")
-    }
-
-    // The one wording of a provider that the petal, the menu bar item and the provider page speak. For example
+    // The one wording of a provider that the flower, the menu bar item and the provider page speak. For example
     // "Claude 79% used across 5 accounts, 1 account needs sign-in", "Grok 1% used, 1 account", or "Claude, 5 accounts need sign-in" when no account has a report.
     var spokenSummary: String {
         let name = ProviderRegistry.displayName(for: provider)
-        let lead = usedFraction == nil ? "\(name) usage unknown" : "\(name) \(UsageFormatting.usedPercent(usedFraction)) used"
+        let lead = usedFraction.map { "\(name) \(UsageFormatting.spokenPercent($0)) used" } ?? "\(name) usage unknown"
         let accounts: String
         switch accountCount {
         case 0: accounts = name
@@ -589,16 +571,49 @@ struct ProviderUsage: Equatable, Sendable {
         return ([accounts] + problemPhrases).joined(separator: ", ")
     }
 
-    // What a list row speaks, and what an emblem's speech starts with, such as "Claude 79% used across 5 accounts, 1 exhausted, 2 near limit, stale".
-    var petalAccessibilityLabel: String {
-        ([spokenSummary] + attention.spokenParts + (isStale ? ["stale"] : [])).joined(separator: ", ")
+    // What the menu bar prints beside the logo: the used share, or, while every account is out, how long until the first is back.
+    func menuBarFigure(now: Date) -> String {
+        guard isOut else { return UsageFormatting.usedPercent(usedFraction) }
+        guard let backAt else { return "out" }
+        return backAt > now ? UsageFormatting.roughSpan(backAt.timeIntervalSince(now)) : "due"
+    }
+
+    // The menu bar item's speech, such as "Claude 28% used across 2 accounts, all out, first back in 42 minutes".
+    func menuBarSentence(now: Date) -> String {
+        var parts = [spokenSummary]
+        if isOut {
+            parts.append(accountCount == 1 ? "out" : readiness.known == accountCount ? "all out" : "\(readiness.known) out")
+            let lead = readiness.known == 1 ? "" : "first "
+            switch UsageFormatting.countdown(to: backAt, now: now) {
+            case .remaining(_, let spoken): parts.append("\(lead)back in \(spoken)")
+            case .passed: parts.append("\(lead)due back")
+            case .unknown: break
+            }
+        }
+        if isStale { parts.append("stale") }
+        return parts.joined(separator: ", ")
+    }
+
+    // The line under the provider's name on its page, and shorter ones for less room: "60% used · updated just now", "60% · updated just now" and "60% used".
+    // Speech adds how many accounts are ready, which the page shows in the middle of its flower.
+    func pageLine(_ status: CollectionStatus, now: Date) -> (lines: [String], spoken: String) {
+        let age = status.age(now: now)
+        let ready = readiness.phrase.map { $0.prefix(1).lowercased() + $0.dropFirst() }
+        let spoken = [spokenSummary, ready, age.spoken].compactMap { $0 }.joined(separator: ", ")
+        let alone = age.lines.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        guard let usedText else { return (alone, spoken) }
+        let used = UsageFormatting.usedPercent(usedFraction)
+        let joined = ["\(usedText) · \(age.lines[0])"] + age.lines.map { "\(used) · \($0)" }
+        guard status.refresh == .failed else { return (joined + [usedText], spoken) }
+        // Once a refresh has failed, the share goes before the age does, and what went wrong is the last thing to leave out.
+        return (Array(joined.dropLast() + alone.dropFirst().prefix(1) + joined.suffix(1) + alone.suffix(1)), spoken)
     }
 }
 
 extension Array where Element == ProviderUsage {
     // Every provider's sentence in one, for the menu bar item.
-    var spokenSummary: String {
-        map(\.spokenSummary).joined(separator: "; ")
+    func menuBarSentence(now: Date) -> String {
+        map { $0.menuBarSentence(now: now) }.joined(separator: "; ")
     }
 }
 
@@ -610,6 +625,9 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
     // Accounts OMP lists without a report, disabled ones first and each kind in the order OMP listed it.
     // A snapshot saved before this list existed has none.
     let accountProblems: [AccountProblem]
+    // Each account's number within its provider: one for each report, then one for each problem account. They start in OMP's order, and an account
+    // keeps its number for as long as OMP lists it, with a report or without one.
+    private(set) var accountNumbers: [Int] = []
 
     init(
         generatedAt: Date,
@@ -660,10 +678,11 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
                 quotas: quotas
             )
         }
+        accountNumbers = numbers(after: nil)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case revision, generatedAt, receivedAt, reports, accountProblems
+        case revision, generatedAt, receivedAt, reports, accountProblems, accountNumbers
     }
 
     init(from decoder: Decoder) throws {
@@ -673,6 +692,40 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         receivedAt = try container.decode(Date.self, forKey: .receivedAt)
         reports = try container.decode([UsageReport].self, forKey: .reports)
         accountProblems = try container.decodeIfPresent([AccountProblem].self, forKey: .accountProblems) ?? []
+        accountNumbers = try container.decodeIfPresent([Int].self, forKey: .accountNumbers) ?? []
+        if accountNumbers.count != listedAccounts.count { accountNumbers = numbers(after: nil) }
+    }
+
+    // The accounts of the reports, then the problem accounts.
+    var listedAccounts: [ListedAccount] {
+        reports.map { ListedAccount(provider: $0.provider, facts: $0.facts, label: $0.privateDisplayLabel) }
+            + accountProblems.map { ListedAccount(provider: $0.provider, facts: $0.facts, label: $0.privateDisplayLabel) }
+    }
+
+    // The same snapshot with every account under the number it had in the last one. A new account takes the lowest number that is free.
+    func numbered(after previous: UsageSnapshot?) -> UsageSnapshot {
+        var copy = self
+        copy.accountNumbers = numbers(after: previous)
+        return copy
+    }
+
+    private func numbers(after previous: UsageSnapshot?) -> [Int] {
+        let accounts = listedAccounts
+        let known = previous.map { Array(zip($0.listedAccounts, $0.accountNumbers)) } ?? []
+        var numbers = [Int](repeating: 0, count: accounts.count)
+        for provider in Set(accounts.map(\.provider)) {
+            let mine = accounts.indices.filter { accounts[$0].provider == provider }
+            let old = known.filter { $0.0.provider == provider }
+            let owners = ListedAccount.predecessors(of: mine.map { accounts[$0] }, among: old.map(\.0))
+            var taken: Set<Int> = []
+            for (index, owner) in zip(mine, owners) {
+                if let owner, taken.insert(old[owner].1).inserted { numbers[index] = old[owner].1 }
+            }
+            for index in mine where numbers[index] == 0 {
+                numbers[index] = (1...).first { taken.insert($0).inserted } ?? 0
+            }
+        }
+        return numbers
     }
 
     private static func isStablyBefore(_ left: SelectedQuota, _ right: SelectedQuota) -> Bool {
@@ -706,8 +759,10 @@ extension UsageSnapshot {
         reports.contains { $0.provider == provider } || accountProblems.contains { $0.provider == provider }
     }
 
-    // When the oldest report was fetched, which makes it the oldest figure the panel shows. Nil when no report says.
-    var oldestReportFetchedAt: Date? { reports.compactMap(\.fetchedAt).min() }
+    // The provider's accounts that must sign in again.
+    func signedOutCount(of provider: String) -> Int {
+        accountProblems.filter { $0.provider == provider && $0.kind == .disconnected }.count
+    }
 
     // Combines snapshots from separate sources (such as OMP and Antigravity CLI) into one snapshot with consistent row identities.
     static func merging(_ snapshots: [UsageSnapshot]) -> UsageSnapshot? {
@@ -748,12 +803,13 @@ extension UsageSnapshot {
                     provider: provider,
                     accountCount: accounts.count,
                     measured: measured,
-                    usedFraction: Self.combinedUsedFraction(of: measured.compactMap(\.quota.amount)),
+                    usedFraction: Self.combinedUsedFraction(of: measured.map(\.quota)),
                     isStale: !measured.isEmpty && measured.allSatisfy { $0.report.isStale(at: now) },
                     attention: ProviderAttention(accountStatuses: accounts.map { $0.status(at: now) }),
                     disconnectedCount: problems.filter { $0.kind == .disconnected }.count,
                     noUsageDataCount: problems.filter { $0.kind == .noUsageData }.count,
-                    readiness: AccountReadiness(accounts.map(\.availability))
+                    readiness: AccountReadiness(accounts.map(\.availability)),
+                    backAt: accounts.compactMap(\.backAt).min()
                 )
             }
             .sorted { ProviderRegistry.ranksBefore($0.provider, $1.provider) }
@@ -785,8 +841,10 @@ extension UsageSnapshot {
 
     // Each account counts as one equal part of 100%. When every account reports a positive limit in one unit, the limits pool instead,
     // so the figure is the used share of the capacity the accounts really have.
-    private static func combinedUsedFraction(of amounts: [UsageAmount]) -> Double? {
-        let measured = amounts.compactMap { amount in amount.progress.map { (limit: amount.limit, unit: amount.unit, share: $0) } }
+    private static func combinedUsedFraction(of quotas: [UsageQuota]) -> Double? {
+        let measured = quotas.compactMap { quota in
+            quota.usedShare.flatMap { share in quota.amount.map { (limit: $0.limit, unit: $0.unit, share: share) } }
+        }
         guard let first = measured.first else { return nil }
         let limits = measured.compactMap { entry in entry.limit.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
         // A missing unit names nothing, so two of them need not match.
@@ -859,7 +917,7 @@ struct MoneyUsage: Equatable, Sendable {
     }
 
     // For example "$12.40 of $553.95", or "$12.40 used" when OMP gives no budget.
-    func text(locale: Locale = .current) -> String {
+    func text(locale: Locale = UsageFormatting.locale) -> String {
         let spent = UsageFormatting.dollars(used, locale: locale)
         return limit.map { "\(spent) of \(UsageFormatting.dollars($0, locale: locale))" } ?? "\(spent) used"
     }
@@ -874,68 +932,88 @@ struct ProductUsageEntry: Equatable, Sendable {
 
     // For example "Cursor 22%".
     var phrase: String { "\(name) \(UsageFormatting.usedPercent(usedFraction))" }
+    var spokenPhrase: String { "\(name) \(usedFraction.map(UsageFormatting.spokenPercent) ?? "usage unknown")" }
 }
 
 // What a window's cell says. The rule lives here so the compact row and the roomy card cannot disagree.
-enum WindowReading: Equatable, Sendable {
-    // The used percent, or a dash when the figure is unknown, and the time until the window resets when it has a reset time.
-    case used(percent: String, resetsIn: String?)
-    // An exhausted window that has a reset time. It says when the window comes back, in place of its percent.
-    case exhausted(resetsIn: String)
+struct WindowReading: Equatable, Sendable {
+    // The used percent, "Out" for a window that ran out, or a dash when the figure is unknown.
+    let figure: String
+    // The time until the window resets, such as "3d 9h", for a place with no room for words. Once that time has passed it says so, because no
+    // report tells yet that the window is back. Nil when the window has no reset time.
+    let time: String?
+    // The same in words, such as "resets in 3d 9h" or "back in 48m".
+    let phrase: String?
+
+    // The largest unit of the time alone, such as "3d", for a column that is too narrow for the rest.
+    var briefTime: String? { time.map { String($0.prefix { $0 != " " }) } }
 }
 
 extension WindowEntry {
+    var isOut: Bool { urgency == .exhausted }
+
     func reading(now: Date) -> WindowReading {
-        let resetsIn: String?
+        let figure = isOut ? "Out" : UsageFormatting.usedPercent(usedFraction)
         switch UsageFormatting.countdown(to: resetsAt, now: now) {
-        case .remaining(let compact, _): resetsIn = compact
-        case .passed: resetsIn = "Recheck"
-        case .unknown: resetsIn = nil
+        case .remaining(let compact, _): return WindowReading(figure: figure, time: compact, phrase: "\(isOut ? "back" : "resets") in \(compact)")
+        case .passed: return WindowReading(figure: figure, time: isOut ? "due back" : "due", phrase: isOut ? "due back" : "due to reset")
+        case .unknown: return WindowReading(figure: figure, time: nil, phrase: nil)
         }
-        if urgency == .exhausted, let resetsIn { return .exhausted(resetsIn: resetsIn) }
-        return .used(percent: usedFraction.map { UsageFormatting.usedPercent($0) } ?? "—", resetsIn: resetsIn)
     }
 
-    // For example "7 day 91% used, resets in 3 days 23 hours".
+    // For example "7 day 91% used, resets in 3 days 23 hours" or "5 hour out, back in 48 minutes".
     func spokenSummary(now: Date) -> String {
-        var parts = ["\(name.spoken) \(usedFraction.map { "\(UsageFormatting.usedPercent($0)) used" } ?? "usage unknown")"]
+        var parts = ["\(name.spoken) \(isOut ? "out" : usedFraction.map { "\(UsageFormatting.spokenPercent($0)) used" } ?? "usage unknown")"]
         if let money { parts.append(money.text()) }
         switch UsageFormatting.countdown(to: resetsAt, now: now) {
-        case .remaining(_, let spoken): parts.append("resets in \(spoken)")
-        case .passed: parts.append("reset passed, recheck")
+        case .remaining(_, let spoken): parts.append("\(isOut ? "back" : "resets") in \(spoken)")
+        case .passed: parts.append(isOut ? "due back, not confirmed yet" : "due to reset, not confirmed yet")
         case .unknown: break
         }
         if let shortage = shortageText(now: now) { parts.append(shortage.spoken) }
         return parts.joined(separator: ", ")
     }
 
-    // For example "runs out in 1d 6h, 3d 4h early". Nil when the quota lasts until its reset at the pace so far, or ran out already.
+    // For example "runs out in 1d 6h". Nil when the quota lasts until its reset at the pace so far, or ran out already.
     func shortageText(now: Date) -> (compact: String, spoken: String)? {
-        guard urgency != .exhausted, let pace, let runsOutAt = pace.runsOutAt, let shortfall = pace.shortfall else { return nil }
+        guard !isOut, let pace, let runsOutAt = pace.runsOutAt, let shortfall = pace.shortfall else { return nil }
         let early = UsageFormatting.span(shortfall)
         guard case .remaining(let compact, let spoken) = UsageFormatting.countdown(to: runsOutAt, now: now) else {
-            return ("runs out \(early.compact) early", "runs out \(early.spoken) before the reset at this pace")
+            return ("may be out by now", "may be out by now at this pace, \(early.spoken) before the reset")
         }
-        return ("runs out in \(compact), \(early.compact) early", "runs out in \(spoken) at this pace, \(early.spoken) before the reset")
+        return ("runs out in \(compact)", "runs out in \(spoken) at this pace, \(early.spoken) before the reset")
     }
 }
 
 // One account on its provider's page: its petal, its row, every window it reports, and what its products have used of the shared pool.
 struct AccountDetail: Equatable, Sendable {
     let report: UsageReport
-    // Report order within the provider, counted from 1.
+    // The account's number within its provider, counted from 1. It stays the same for as long as OMP lists the account.
     let number: Int
-    // The used share of the one quota the provider's figure counts for this account, so the account's petal and the provider's petal agree.
+    // The provider has no other account, so a name alone says which one this is.
+    let isAlone: Bool
+    // The window of the one quota that the provider's figure counts for this account, so the account's petal and the provider's figure agree.
     // Nil when the account is not measured.
-    let capacityFraction: Double?
-    // When that quota resets, and how its use compares with the time passed.
-    let capacityResetsAt: Date?
-    let capacityPace: UsagePace?
+    let capacity: WindowEntry?
     let isStale: Bool
     let status: AccountStatus
     let windows: [WindowEntry]
     // What the account's products have used of the shared pool, as OMP reports it, in report order. Empty for an account that reports none.
     let productUsage: [ProductUsageEntry]
+
+    var capacityFraction: Double? { capacity?.usedFraction }
+
+    // The account's own name, or its number while names are hidden and when OMP gives it none.
+    func label(revealing: Bool) -> String {
+        (revealing ? report.revealedAccountLabel : nil) ?? UsageFormatting.accountAlias(number)
+    }
+
+    // How old the figures of a stale account are, such as "2h 5m old". Nil while they are fresh.
+    func dataAge(now: Date) -> (compact: String, spoken: String)? {
+        guard isStale, let fetchedAt = report.fetchedAt else { return nil }
+        let age = now.timeIntervalSince(fetchedAt)
+        return ("\(UsageFormatting.ageDescription(age)) old", "\(UsageFormatting.spokenAge(age)) old")
+    }
 
     // The account's weekly window, when OMP reports one. Its reset time moves forward when a new week begins.
     var weeklyWindow: WindowEntry? {
@@ -957,7 +1035,7 @@ struct AccountDetail: Equatable, Sendable {
         return reset.timeIntervalSince(previousReset) > 60
     }
 
-    // Credits that reset a quota, as the account's capsule counts them. Nil when OMP reports none.
+    // The account's saved resets. Nil when OMP reports none.
     var resetCredits: ResetCredits? { report.resetCredits.flatMap { $0.available > 0 ? $0 : nil } }
 
     // Whether to offer one of them. An account that still works would waste it, and OMP says when none can be used now.
@@ -966,20 +1044,17 @@ struct AccountDetail: Equatable, Sendable {
         return (resetCredits.redeemable ?? resetCredits.available) > 0
     }
 
-    // For example "2 reset credits available", plus what can be spent now and when the soonest expires when OMP says.
+    // For example "2 saved resets", plus what can be spent now and when the next one expires when OMP says.
     func resetCreditsPhrase(now: Date) -> String? {
         guard let resetCredits else { return nil }
-        let count = resetCredits.available
-        var parts = ["\(count) reset credit\(count == 1 ? "" : "s") available"]
-        if let redeemable = resetCredits.redeemable, redeemable < count {
+        var parts = [UsageFormatting.savedResets(resetCredits.available)]
+        if let redeemable = resetCredits.redeemable, redeemable < resetCredits.available {
             parts.append(redeemable == 0 ? "none usable now" : "\(redeemable) usable now")
         }
-        if let earliestExpiry = resetCredits.earliestExpiry {
-            switch UsageFormatting.countdown(to: earliestExpiry, now: now) {
-            case .remaining(_, let spoken): parts.append("soonest expires in \(spoken)")
-            case .passed: parts.append("soonest reset expired")
-            case .unknown: break
-            }
+        switch UsageFormatting.countdown(to: resetCredits.earliestExpiry, now: now) {
+        case .remaining(_, let spoken): parts.append("the next expires in \(spoken)")
+        case .passed: parts.append("the next has expired")
+        case .unknown: break
         }
         return parts.joined(separator: ", ")
     }
@@ -993,35 +1068,49 @@ struct AccountDetail: Equatable, Sendable {
         productUsage.isEmpty ? nil : productUsage.map(\.phrase).joined(separator: " · ")
     }
 
+    // What an account says whose report holds nothing to show, in the words of an account without a report. Nil when there is something.
+    var emptyHint: String? {
+        windows.isEmpty && productUsage.isEmpty ? AccountProblemKind.noUsageData.hint(for: report.provider) : nil
+    }
+
     // The used share of the window closest to running out. Nil when no window has a figure.
     var mostUsedFraction: Double? { windows.compactMap(\.usedFraction).max() }
 
-    // When an exhausted account has room again. Nil when it has room now, and when OMP does not say.
-    var clearsAt: Date? {
-        guard case .out(let backAt) = report.availability else { return nil }
-        return backAt
+    // How much is used where the account is tightest, which says how much room it has: the most used of the limits that cover all of it, because a part
+    // that ran low does not hold up the rest. An account that has only parts takes the most used of those that still work.
+    var tightestShare: Double? {
+        let whole = zip(report.limits, windows)
+            .filter { UsageFormatting.coverage(of: $0.0, provider: report.provider) == .account }
+            .compactMap(\.1.usedFraction)
+        return whole.max() ?? windows.filter { !$0.isOut }.compactMap(\.usedFraction).max() ?? mostUsedFraction
     }
+
+    // When an account that is out has room again. Nil when it has room now, and when OMP does not say.
+    var clearsAt: Date? { report.backAt }
 
     // The window that would leave the account waiting longest at the pace so far. Nil when every window lasts.
     var shortage: WindowEntry? {
         windows
-            .filter { $0.urgency != .exhausted && $0.pace?.runsOutAt != nil }
+            .filter { !$0.isOut && $0.pace?.runsOutAt != nil }
             .max { ($0.pace?.shortfall ?? 0) < ($1.pace?.shortfall ?? 0) }
     }
 
-    // For example "7d runs out in 1d 6h, 3d 4h early". An exhausted account says when it comes back and not what else would run out.
+    // For example "7d runs out in 1d 6h". An account that is out says when it comes back and not what else would run out.
     func shortageText(now: Date) -> String? {
         guard status != .exhausted, let shortage, let text = shortage.shortageText(now: now) else { return nil }
         return "\(shortage.name.short) \(text.compact)"
     }
 
-    // An exhausted account leads, and the one that clears first comes first. Partly exhausted, near-limit and early accounts follow, then the rest,
-    // each by most used. The account number breaks ties.
+    // An account that is out leads, and the one that clears first comes first. Partly out, near-limit and early accounts follow, each by most used.
+    // The ones that need nothing come last, and the one with the most room, which is the one to use, leads them. The account number breaks ties.
     static func ranksBefore(_ left: AccountDetail, _ right: AccountDetail) -> Bool {
         if left.status != right.status { return left.status < right.status }
-        if left.status == .exhausted, let order = ordered(left.clearsAt, right.clearsAt, ascending: true) { return order }
-        if let order = ordered(left.mostUsedFraction, right.mostUsedFraction, ascending: false) { return order }
-        return left.number < right.number
+        let order: Bool? = switch left.status {
+        case .exhausted: ordered(left.clearsAt, right.clearsAt, ascending: true) ?? ordered(left.mostUsedFraction, right.mostUsedFraction, ascending: false)
+        case .partlyExhausted, .nearLimit, .runsOutEarly: ordered(left.mostUsedFraction, right.mostUsedFraction, ascending: false)
+        case .ok: ordered(left.tightestShare, right.tightestShare, ascending: true)
+        }
+        return order ?? (left.number < right.number)
     }
 
     // A tie is nil, so the caller falls through to its next key. A missing value comes after every known one.
@@ -1032,12 +1121,17 @@ struct AccountDetail: Equatable, Sendable {
         return ascending ? left < right : left > right
     }
 
-    // For example "Account 2, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used, 2 reset credits available".
+    // For example "Account 2, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used, 2 saved resets".
     // Windows that need attention come first. A badge that wears a logo says so right after the account's name, with what the logo is, as in
     // "person@gmail.com, Gmail email provider, account 2, near limit, ...", so the label never says more than the badge shows.
     func accessibilityLabel(accountLabel: String, now: Date, company: AccountCompany? = nil) -> String {
         var parts = [accountLabel]
-        if let company { parts.append(company.spokenBadge(number: number)) }
+        if let company {
+            parts.append(company.spokenBadge(number: number))
+        } else if !isAlone, accountLabel != UsageFormatting.accountAlias(number) {
+            // The front page and the notifications know the account by its number.
+            parts.append("account \(number)")
+        }
         if let label = status.label { parts.append(label.lowercased()) }
         if !windows.isEmpty {
             let urgencies: [QuotaUrgency?] = [.exhausted, .nearLimit, .runsOutEarly, nil]
@@ -1045,9 +1139,10 @@ struct AccountDetail: Equatable, Sendable {
             parts.append(ranked.map { $0.spokenSummary(now: now) }.joined(separator: "; "))
         }
         if !productUsage.isEmpty {
-            parts.append("product usage reported by OMP: \(productUsage.map(\.phrase).joined(separator: "; "))")
+            parts.append("product usage reported by OMP: \(productUsage.map(\.spokenPhrase).joined(separator: "; "))")
         }
-        if isStale { parts.append("stale") }
+        if let emptyHint { parts.append(emptyHint) }
+        if let age = dataAge(now: now) { parts.append("data \(age.spoken)") }
         if let phrase = resetCreditsPhrase(now: now) { parts.append(phrase) }
         return parts.joined(separator: ", ")
     }
@@ -1055,41 +1150,69 @@ struct AccountDetail: Equatable, Sendable {
 
 // One account problem on its provider's page: a row with no windows and no bar.
 struct ProblemDetail: Equatable, Sendable {
-    var hint: String { problem.kind.hint(for: problem.provider) }
-
     let problem: AccountProblem
-    // Order among the provider's problems as OMP listed them, counted from 1.
+    // The account's number within its provider, which it had while it still had a report.
     let number: Int
-    // Position among the provider's problems of the same kind, counted from 1. Nil for the only one of its kind, which needs no number.
-    let kindNumber: Int?
+    let isAlone: Bool
 
-    // The kind's name, numbered when the provider has several of the kind. When identifiers are revealed, the account's own label replaces it.
+    // The account's own name, or its number while names are hidden and when OMP gives it none.
     func label(revealing: Bool) -> String {
-        if revealing, let own = problem.privateDisplayLabel { return own }
-        return kindNumber.map { "\(problem.kind.title) \($0)" } ?? problem.kind.title
+        (revealing ? problem.privateDisplayLabel : nil) ?? UsageFormatting.accountAlias(number)
     }
 
-    // For example "since 3h 12m ago". Nil when OMP does not say when the account was disabled.
-    func sinceText(now: Date) -> String? {
-        problem.since.map { "since \(UsageFormatting.agoPhrase(now.timeIntervalSince($0)))" }
+    // What stands under the name, such as "Signed out 3h 12m ago" and "Refresh token not found or invalid", else what to do.
+    func lines(now: Date) -> [String] {
+        lines(now: now, ago: UsageFormatting.agoPhrase)
     }
 
-    // For example "Disconnected account 2, Refresh token not found or invalid, since 3h 12m ago, Sign in again in OMP".
+    private func lines(now: Date, ago: (TimeInterval) -> String) -> [String] {
+        let since = problem.since.map { "Signed out \(ago(now.timeIntervalSince($0)))" }
+        let known = [since, problem.reason].compactMap { $0 }
+        return known.isEmpty ? [problem.kind.hint(for: problem.provider)] : known
+    }
+
+    // For example "person@example.com, account 2, Signed out 3 hours 12 minutes ago, Refresh token not found or invalid".
     func accessibilityLabel(label: String, now: Date) -> String {
-        [label, problem.reason, sinceText(now: now), hint].compactMap { $0 }.joined(separator: ", ")
+        let name = isAlone || label == UsageFormatting.accountAlias(number) ? [label] : [label, "account \(number)"]
+        return (name + lines(now: now, ago: UsageFormatting.spokenAgo)).joined(separator: ", ")
     }
 }
 
 // One provider's emblem and page: the provider's figures, each of its accounts, and each account that has a problem.
 struct ProviderDetail: Equatable, Sendable {
+    // One row of the page.
+    enum Row: Equatable, Identifiable, Sendable {
+        case account(AccountDetail)
+        case problem(ProblemDetail)
+
+        // An account and a problem account of one provider never share a number.
+        var id: Int {
+            switch self {
+            case .account(let account): account.number
+            case .problem(let problem): problem.number
+            }
+        }
+    }
+
     let usage: ProviderUsage
     // In account-number order, so an account's petal keeps its place from one refresh to the next.
     let accounts: [AccountDetail]
-    // In the order OMP listed them. A problem account has no figure, so its row follows the account rows.
+    // In the order OMP listed them. A problem account has no figure, so it is no petal.
     let problems: [ProblemDetail]
 
-    // Most urgent first, which is the order of the rows.
+    // Most urgent first.
     var accountsByUrgency: [AccountDetail] { accounts.sorted(by: AccountDetail.ranksBefore) }
+
+    // The accounts by urgency, with the signed-out ones before those that need nothing, so a long list cannot hide them. An account that only lacks
+    // usage data asks for nothing and comes last.
+    var rows: [Row] {
+        let accounts = accountsByUrgency
+        let signedOut = problems.filter { $0.problem.kind == .disconnected }
+        return accounts.filter { $0.status != .ok }.map(Row.account)
+            + signedOut.map(Row.problem)
+            + accounts.filter { $0.status == .ok }.map(Row.account)
+            + problems.filter { $0.problem.kind == .noUsageData }.map(Row.problem)
+    }
 
     // Every window name that any account reports, in the order they first appear, so each row lines its windows up under one heading.
     var windowColumns: [String] {
@@ -1100,11 +1223,18 @@ struct ProviderDetail: Equatable, Sendable {
         return names
     }
 
-    var hasStaleAccount: Bool { accounts.contains(where: \.isStale) }
-
     // The provider's summary, then what the line under its name says, so the emblem speaks what it shows.
     func emblemAccessibilityLabel(now: Date) -> String {
-        ([usage.petalAccessibilityLabel] + [ProviderOutlook(self, now: now)?.spoken(now: now)].compactMap { $0 }).joined(separator: ", ")
+        let outlook = ProviderOutlook(self, now: now)
+        let flags = usage.accountCount == 1 ? loneFlag(outlook) : usage.attention.spokenParts
+        let parts = [usage.spokenSummary] + flags + (usage.isStale ? ["stale"] : []) + [outlook?.spoken(now: now)].compactMap { $0 }
+        return parts.joined(separator: ", ")
+    }
+
+    // The status of a provider's only account, which needs no count. Empty when what the outlook speaks names the limit or says when it runs out.
+    private func loneFlag(_ outlook: ProviderOutlook?) -> [String] {
+        guard outlook?.limit == nil, let status = accounts.first?.status, status != .runsOutEarly, let label = status.label else { return [] }
+        return [label.lowercased()]
     }
 
     // For example "Claude 3", or "Grok" for a provider with one account, which needs no number.
@@ -1132,25 +1262,28 @@ extension UsageSnapshot {
     }
 
     private func detail(of usage: ProviderUsage, now: Date) -> ProviderDetail {
-        let capacity = Dictionary(uniqueKeysWithValues: usage.measured.map { ($0.report.id, $0.quota) })
-        let accounts = reports
-            .filter { $0.provider == usage.provider }
-            .enumerated()
-            .map { offset, report in
-                let main = capacity[report.id]
+        let capacityQuotas = Set(usage.measured.map(\.quota.id))
+        let isAlone = listedAccounts.filter { $0.provider == usage.provider }.count == 1
+        let accounts = zip(reports, accountNumbers)
+            .filter { $0.0.provider == usage.provider }
+            .sorted { $0.1 < $1.1 }
+            .map { report, number in
+                let windows = Self.windowEntries(of: report, now: now)
                 return AccountDetail(
                     report: report,
-                    number: offset + 1,
-                    capacityFraction: main?.amount?.progress,
-                    capacityResetsAt: main?.resetsAt,
-                    capacityPace: main.flatMap { report.pace(of: $0, at: now) },
+                    number: number,
+                    isAlone: isAlone,
+                    capacity: zip(report.limits, windows).first { capacityQuotas.contains($0.0.id) }?.1,
                     isStale: report.isStale(at: now),
                     status: report.status(at: now),
-                    windows: Self.windowEntries(of: report, now: now),
+                    windows: windows,
                     productUsage: report.productUsage.map { ProductUsageEntry(name: $0.productName, usedFraction: $0.amount?.progress) }
                 )
             }
-        return ProviderDetail(usage: usage, accounts: accounts, problems: problemDetails(of: usage.provider))
+        let problems = zip(accountProblems, accountNumbers.dropFirst(reports.count))
+            .filter { $0.0.provider == usage.provider }
+            .map { ProblemDetail(problem: $0, number: $1, isAlone: isAlone) }
+        return ProviderDetail(usage: usage, accounts: accounts, problems: problems)
     }
 
     private static func windowEntries(of report: UsageReport, now: Date) -> [WindowEntry] {
@@ -1167,20 +1300,6 @@ extension UsageSnapshot {
             )
         }
     }
-
-    private func problemDetails(of provider: String) -> [ProblemDetail] {
-        let problems = accountProblems.filter { $0.provider == provider }
-        let totals = Dictionary(grouping: problems, by: \.kind).mapValues(\.count)
-        var seen: [AccountProblemKind: Int] = [:]
-        return problems.enumerated().map { offset, problem in
-            seen[problem.kind, default: 0] += 1
-            return ProblemDetail(
-                problem: problem,
-                number: offset + 1,
-                kindNumber: totals[problem.kind, default: 0] > 1 ? seen[problem.kind] : nil
-            )
-        }
-    }
 }
 
 enum UsageSnapshotOrigin: Equatable, Sendable {
@@ -1194,59 +1313,122 @@ enum UsageRefreshStatus: Equatable, Sendable {
     case failed
 }
 
-struct UsageFreshness: Equatable, Sendable {
-    static let staleAfterSeconds: TimeInterval = 15 * 60
-
-    let origin: UsageSnapshotOrigin?
-    let fetchedAt: Date?
-    let refreshStatus: UsageRefreshStatus
-
-    func isStale(at now: Date) -> Bool {
-        ageSeconds(at: now).map { $0 >= Self.staleAfterSeconds } ?? false
-    }
-
-    func displayLabel(now: Date) -> String {
-        if origin == nil, refreshStatus == .idle { return "Waiting for OMP" }
-        if origin == nil, refreshStatus == .refreshing { return "Connecting to OMP" }
-
-        var parts: [String] = []
-        if refreshStatus == .failed { parts.append("Refresh failed") }
-        if refreshStatus == .refreshing { parts.append("Refreshing") }
-        if origin == .cached { parts.append("Saved") }
-        if isStale(at: now) { parts.append("Stale") }
-        if let age = ageSeconds(at: now) {
-            parts.append("Provider data \(UsageFormatting.ageDescription(age)) old")
-        } else if origin != nil || refreshStatus != .idle {
-            parts.append("Provider age unknown")
-        }
-        return parts.isEmpty ? "Waiting for OMP" : parts.joined(separator: " · ")
-    }
-
-    private func ageSeconds(at now: Date) -> TimeInterval? {
-        guard let fetchedAt else { return nil }
-        let age = max(0, now.timeIntervalSince(fetchedAt))
-        return age.isFinite ? age : nil
-    }
-}
-
-// What the panel header's second line says about the data on screen.
+// How old the data on screen is and what the refresh is doing. The panel's header, the menu bar item and VoiceOver all take their words from here.
 enum CollectionStatus: Equatable, Sendable {
-    case noSnapshot(UsageRefreshStatus)
-    // `dataDate` is when the snapshot's oldest figure was fetched.
-    case snapshot(UsageSnapshotOrigin, dataDate: Date, refresh: UsageRefreshStatus)
+    // The accounts whose figures are behind the others', such as "Claude 5" or "7 accounts", and when the oldest of them was read.
+    struct Older: Equatable, Sendable {
+        let name: String
+        let count: Int
+        let dataDate: Date
+    }
 
-    func text(now: Date) -> String {
-        switch self {
-        case .noSnapshot(.refreshing): return "Refreshing OMP"
-        case .noSnapshot(.failed): return "Refresh failed"
-        case .noSnapshot(.idle): return "Waiting for OMP"
-        case .snapshot(let origin, let dataDate, let refresh):
-            let age = UsageFormatting.agoPhrase(now.timeIntervalSince(dataDate))
-            switch refresh {
-            case .refreshing: return "Refreshing · updated \(age)"
-            case .failed: return "Refresh failed · data from \(age)"
-            case .idle: return origin == .cached ? "Saved snapshot · updated \(age)" : "Updated \(age)"
+    case noSnapshot(UsageRefreshStatus)
+    // `dataDate` is when the current figures were read, or the oldest one when none is current.
+    case snapshot(UsageSnapshotOrigin, dataDate: Date, refresh: UsageRefreshStatus, older: Older? = nil)
+
+    // One old account does not date the whole panel, so the line takes the age of the current figures and names what is behind them. `provider`
+    // narrows it to one provider's accounts, for that provider's page.
+    init(
+        _ snapshot: UsageSnapshot,
+        origin: UsageSnapshotOrigin,
+        isRefreshing: Bool = false,
+        ompFailed: Bool = false,
+        antigravityFailed: Bool = false,
+        provider: String? = nil,
+        now: Date
+    ) {
+        func isAntigravity(_ id: String) -> Bool { ProviderRegistry.tool(for: id) == .antigravity }
+        let details = snapshot.providerDetails(now: now).filter { provider == nil || $0.usage.provider == provider }
+        // Nearly everything comes from OMP, so its failure is the panel's. One of Antigravity's only leaves its own account behind the others.
+        let hasFailed = (ompFailed && provider.map(isAntigravity) != true) || (antigravityFailed && details.allSatisfy { isAntigravity($0.usage.provider) })
+        var current: [Date] = []
+        var older: [(name: String, dataDate: Date)] = []
+        for detail in details {
+            for account in detail.accounts {
+                guard let dataDate = account.report.fetchedAt else { continue }
+                let isBehind = antigravityFailed && isAntigravity(detail.usage.provider) && now.timeIntervalSince(dataDate) >= 60
+                if account.isStale || isBehind { older.append((detail.name(of: account), dataDate)) } else { current.append(dataDate) }
             }
+        }
+        let refresh: UsageRefreshStatus = isRefreshing ? .refreshing : hasFailed ? .failed : .idle
+        let oldest = older.map(\.dataDate).min()
+        guard !hasFailed, let dataDate = current.min(), let oldest else {
+            // After a failed refresh only the accounts of the tool that did not answer date the line.
+            let dates = details
+                .filter { !hasFailed || (isAntigravity($0.usage.provider) ? antigravityFailed : ompFailed) }
+                .flatMap(\.accounts).compactMap(\.report.fetchedAt)
+            // Without a report the time of the snapshot stands in, but one with accounts of both tools has the time of the one that answered last.
+            let isMixed = Set(snapshot.listedAccounts.map { isAntigravity($0.provider) }).count > 1
+            let dataDate = dates.min() ?? (hasFailed && isMixed ? nil : snapshot.generatedAt)
+            self = dataDate.map { .snapshot(origin, dataDate: $0, refresh: refresh) } ?? .noSnapshot(refresh)
+            return
+        }
+        let name = older.count == 1 ? older[0].name : "\(older.count) accounts"
+        self = .snapshot(origin, dataDate: dataDate, refresh: refresh, older: Older(name: name, count: older.count, dataDate: oldest))
+    }
+
+    // For example "Updated just now · Claude 5 from 2h 5m ago".
+    func text(now: Date) -> String {
+        line(ago: { UsageFormatting.agoPhrase(now.timeIntervalSince($0)) }, age: { UsageFormatting.ageDescription(now.timeIntervalSince($0)) })
+    }
+
+    // The same line for a voice, which would read "2h 5m" as letters.
+    func spoken(now: Date) -> String {
+        line(ago: { UsageFormatting.spokenAgo(now.timeIntervalSince($0)) }, age: { UsageFormatting.spokenAge(now.timeIntervalSince($0)) })
+            .replacingOccurrences(of: " · ", with: ", ")
+    }
+
+    var refresh: UsageRefreshStatus {
+        switch self {
+        case .noSnapshot(let refresh), .snapshot(_, _, let refresh, _): refresh
+        }
+    }
+
+    // The line, and shorter ones for less room, such as "Updated just now · 1 account 2h 5m old" and "Updated just now".
+    func lines(now: Date) -> [String] {
+        let text = text(now: now)
+        let lead = text.components(separatedBy: " · ")[0]
+        var lines = [text]
+        // Counted in place of named, the accounts that are behind the others need less room.
+        if case .snapshot(.live, _, .idle, _?) = self { lines += age(now: now).lines.map { "\(lead) · \($0)" } }
+        if refresh == .failed { lines += age(now: now).lines.dropFirst().map { $0.prefix(1).uppercased() + $0.dropFirst() } }
+        lines.append(lead)
+        return lines.enumerated().filter { lines.firstIndex(of: $0.element) == $0.offset }.map(\.element)
+    }
+
+    // Only how old the figures are, for a line that starts with something else, and shorter ones for less room. Accounts that are behind the others date
+    // the figure they are part of, so they come before the age of the rest.
+    func age(now: Date) -> (lines: [String], spoken: String) {
+        guard case .snapshot(_, let dataDate, let refresh, let older) = self else { return ([text(now: now)], spoken(now: now)) }
+        let seconds = now.timeIntervalSince(dataDate)
+        let ago = UsageFormatting.agoPhrase(seconds), spokenAgo = UsageFormatting.spokenAgo(seconds)
+        if refresh == .failed {
+            return (
+                ["refresh failed · data from \(ago)", "refresh failed · \(UsageFormatting.ageDescription(seconds)) old", "refresh failed"],
+                "refresh failed, data from \(spokenAgo)"
+            )
+        }
+        guard let older else { return (["updated \(ago)"], "updated \(spokenAgo)") }
+        let behind = now.timeIntervalSince(older.dataDate)
+        let age = UsageFormatting.ageDescription(behind), spokenAge = UsageFormatting.spokenAge(behind)
+        if older.count == 1 { return (["1 account \(age) old"], "updated \(spokenAgo), 1 account \(spokenAge) old") }
+        return (
+            ["\(older.count) accounts up to \(age) old", "\(older.count) up to \(age) old"],
+            "updated \(spokenAgo), \(older.count) accounts up to \(spokenAge) old"
+        )
+    }
+
+    private func line(ago: (Date) -> String, age: (Date) -> String) -> String {
+        switch self {
+        case .noSnapshot(.refreshing): "Refreshing OMP"
+        case .noSnapshot(.failed): "Refresh failed"
+        case .noSnapshot(.idle): "Waiting for OMP"
+        case .snapshot(_, let dataDate, .refreshing, _): "Refreshing · updated \(ago(dataDate))"
+        case .snapshot(_, let dataDate, .failed, _): "Refresh failed · data from \(ago(dataDate))"
+        case .snapshot(.cached, let dataDate, .idle, _): "Saved snapshot · updated \(ago(dataDate))"
+        case .snapshot(.live, let dataDate, .idle, nil): "Updated \(ago(dataDate))"
+        case .snapshot(.live, let dataDate, .idle, let older?):
+            "Updated \(ago(dataDate)) · \(older.name) \(older.count == 1 ? "from \(ago(older.dataDate))" : "up to \(age(older.dataDate)) old")"
         }
     }
 }
@@ -1262,12 +1444,18 @@ enum UsageFormatting {
     // The panel is in English, so its day names are too. Hours follow the user's region.
     static let locale: Locale = {
         var components = Locale.Components(locale: .current)
-        components.languageComponents = Locale.Language.Components(languageCode: .english)
+        // The region is part of the language, so it goes along. Without it every clock would read as an American one.
+        components.languageComponents = Locale.Language.Components(languageCode: .english, region: components.languageComponents.region)
         return Locale(components: components)
     }()
 
     static func accountAlias(_ number: Int) -> String {
         "Account \(number)"
+    }
+
+    // For example "2 saved resets".
+    static func savedResets(_ count: Int) -> String {
+        "\(count) saved reset\(count == 1 ? "" : "s")"
     }
 
     private enum DurationUnit {
@@ -1339,7 +1527,7 @@ enum UsageFormatting {
     // after that are counted, so every quota keeps a column of its own.
     static func windowNames(for quotas: [UsageQuota], provider: String) -> [WindowName] {
         let initial: [WindowName]
-        if provider.lowercased() == ProviderRegistry.antigravityID {
+        if ProviderRegistry.tool(for: provider) == .antigravity {
             initial = quotas.map(antigravityWindowName(for:))
         } else {
             let shorts = quotas.map { compactWindowLabel(for: $0, provider: provider) }
@@ -1399,12 +1587,16 @@ enum UsageFormatting {
     }
 
     // OMP reports Google AI Ultra's monthly allowance per bundled model with no window duration, naming each row after the model
-    // (OMP packages/ai/src/usage/google-ai-ultra.ts), such as "Gemini 4 Hydrogen" or "Gemini 3.5 Flash-Lite". On the Gemini page,
-    // dropping the repeated leading "Gemini " keeps each card line and compact column legible while VoiceOver still reads the full model name.
+    // (OMP packages/ai/src/usage/google-ai-ultra.ts), such as "Gemini 4 Hydrogen" or "Gemini 3.5 Flash-Lite". Claude's spending beside its plan has no
+    // window either and is called "Claude Extra Usage" (OMP 19.8.14, packages/ai/src/usage/claude.ts). On the provider's own page, dropping the repeated
+    // leading name keeps each card line and compact column legible while VoiceOver still reads the full name. Cursor's "Cursor Models" keeps its name,
+    // because there it tells one pool from another.
+    private static let selfNamingProviders: Set<String> = ["anthropic", "google-ai-ultra"]
+
     private static func compactWindowLabel(for quota: UsageQuota, provider: String) -> String {
         let short = shortLabel(for: quota)
         guard
-            provider.lowercased() == "google-ai-ultra",
+            selfNamingProviders.contains(provider.lowercased()),
             quota.window?.durationMilliseconds == nil
         else { return short }
         return strippingLeadingWord(ProviderRegistry.displayName(for: provider), from: short) ?? short
@@ -1426,9 +1618,9 @@ enum UsageFormatting {
         return WindowName(short: "Shared pool", spoken: [length, "shared pool"].compactMap { $0 }.joined(separator: " "))
     }
 
-    // Money in US dollars as the reader's locale writes it, such as "$553.95".
-    static func dollars(_ value: Double, locale: Locale = .current) -> String {
-        value.formatted(.currency(code: "USD").locale(locale))
+    // Money in US dollars, such as "$553.95", in the panel's English and the digits of the user's region. The narrow symbol keeps it from reading "US$".
+    static func dollars(_ value: Double, locale: Locale = UsageFormatting.locale) -> String {
+        value.formatted(.currency(code: "USD").presentation(.narrow).locale(locale))
     }
 
     // What a label says besides the provider and its window, such as "Credits" in "SuperGrok Weekly Credits". A word fused to the
@@ -1465,7 +1657,15 @@ enum UsageFormatting {
     // Whole digits and a percent sign. An en dash stands for a share that is unknown.
     static func usedPercent(_ fraction: Double?) -> String {
         guard let fraction, fraction.isFinite else { return "–" }
-        return "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
+        // Only a limit with nothing used reads 0%, and only a full one reads 100%.
+        if fraction <= 0 { return "0%" }
+        if fraction >= 1 { return "100%" }
+        return fraction < 0.01 ? "<1%" : "\(min(Int((fraction * 100).rounded()), 99))%"
+    }
+
+    // The same for a voice, which skips the sign of "<1%".
+    static func spokenPercent(_ fraction: Double) -> String {
+        fraction > 0 && fraction < 0.01 ? "under 1 percent" : usedPercent(fraction)
     }
 
     static func countdown(to resetsAt: Date?, now: Date) -> ResetCountdown {
@@ -1486,9 +1686,9 @@ enum UsageFormatting {
         }
         let hours = minutes / 60
         if hours < 24 {
-            return ("\(hours)h \(minutes % 60)m", spokenSpan((hours, "hour"), (minutes % 60, "minute")))
+            return (minutes % 60 == 0 ? "\(hours)h" : "\(hours)h \(minutes % 60)m", spokenSpan((hours, "hour"), (minutes % 60, "minute")))
         }
-        return ("\(hours / 24)d \(hours % 24)h", spokenSpan((hours / 24, "day"), (hours % 24, "hour")))
+        return (hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d \(hours % 24)h", spokenSpan((hours / 24, "day"), (hours % 24, "hour")))
     }
 
     // For example "5h", "5h and 7d", or "1, 3 and 4".
@@ -1497,9 +1697,47 @@ enum UsageFormatting {
         return "\(items.dropLast().joined(separator: ", ")) and \(last)"
     }
 
+    // A text from a CLI as a sentence. Some end in a period and some do not.
+    static func sentence(_ text: String) -> String {
+        var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix(".") { text.removeLast() }
+        return text.isEmpty ? "" : "\(text)."
+    }
+
+    // OMP's id of a window as a sentence names it, such as "7-day Fable" for "anthropic:7d:fable".
+    static func inWords(windowID: String) -> String {
+        let units = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week", "mo": "month"]
+        return windowID.split(separator: ":").dropFirst().map { part in
+            guard let match = part.wholeMatch(of: #/(\d+)(mo|[smhdw])/#), let unit = units[String(match.output.2)] else { return part.capitalized }
+            return "\(match.output.1)-\(unit)"
+        }.joined(separator: " ")
+    }
+
+    // A weekday names one day only this far from now.
+    static let weekdayReach: TimeInterval = 6 * 86_400
+
+    // The full hour nearest to a time that is no more exact than that. Near midnight it can be on the next day, so its day is read from it too.
+    static func nearestHour(to date: Date, timeZone: TimeZone = .current) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar.dateInterval(of: .hour, for: date.addingTimeInterval(1_800))?.start ?? date
+    }
+
+    // A full hour, such as "2 PM" or "14:00". A 24-hour clock would print the bare "14", which reads as a day of the month.
+    static func hour(_ date: Date, locale: Locale = UsageFormatting.locale, timeZone: TimeZone = .current) -> String {
+        let style = Date.FormatStyle(locale: locale, timeZone: timeZone)
+        let text = date.formatted(style.hour())
+        return text.allSatisfy(\.isNumber) ? date.formatted(style.hour().minute()) : text
+    }
+
     // Only the largest unit, such as "3d", where there is no room for two.
     static func roughSpan(_ seconds: TimeInterval) -> String {
         String(span(seconds).compact.prefix { $0 != " " })
+    }
+
+    // The same in words, such as "3 days".
+    static func roughSpokenSpan(_ seconds: TimeInterval) -> String {
+        span(seconds).spoken.split(separator: " ").prefix(2).joined(separator: " ")
     }
 
     // For example "3 days 23 hours". A part that is zero is left out, so exactly one hour reads "1 hour".
@@ -1511,14 +1749,18 @@ enum UsageFormatting {
     }
 
     static func ageDescription(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "age unknown" }
-        if seconds < 60 { return "under 1m" }
-        let minutes = Int(seconds / 60)
-        if minutes < 60 { return "\(minutes)m" }
-        let hours = minutes / 60
-        if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h \(minutes % 60)m" }
-        let days = hours / 24
-        return hours % 24 == 0 ? "\(days)d" : "\(days)d \(hours % 24)h"
+        guard seconds.isFinite, seconds < Double(Int.max) else { return "age unknown" }
+        return seconds < 60 ? "under 1m" : span(seconds).compact
+    }
+
+    // The same age in words. A voice reads "under 1m old" as "under 1 meter old".
+    static func spokenAge(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds < Double(Int.max) else { return "age unknown" }
+        return seconds < 60 ? "under 1 minute" : span(seconds).spoken
+    }
+
+    static func spokenAgo(_ seconds: TimeInterval) -> String {
+        seconds < 60 ? "just now" : "\(spokenAge(seconds)) ago"
     }
 
     // For example "just now" and "3m ago". An age under a minute reads "just now", and any other age reuses `ageDescription`.
@@ -1529,6 +1771,19 @@ enum UsageFormatting {
     private static func formatNumber(_ value: Double) -> String {
         guard value.isFinite else { return "Unknown" }
         return value.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+    }
+}
+
+// The command-line tools that report usage and sign accounts in.
+enum UsageTool: Sendable {
+    case omp
+    case antigravity
+
+    var name: String {
+        switch self {
+        case .omp: "OMP"
+        case .antigravity: "Antigravity CLI"
+        }
     }
 }
 
@@ -1557,6 +1812,11 @@ enum ProviderRegistry {
 
     static func badgeLetter(for providerID: String) -> String {
         entry(for: providerID).badgeLetter
+    }
+
+    // The tool that reports the provider and signs its accounts in.
+    static func tool(for providerID: String) -> UsageTool {
+        providerID.lowercased() == antigravityID ? .antigravity : .omp
     }
 
     // Known providers come first in registry order, and unknown ones follow alphabetically.

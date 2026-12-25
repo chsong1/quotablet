@@ -110,16 +110,23 @@ struct SavedResetLogin: Equatable, Sendable {
     let obstacle: String?
     let credits: [Credit]
 
+    // Whose login it is, as a report that names it would say.
+    var account: AccountFacts {
+        var account = facts
+        account.logins = [credentialID]
+        return account
+    }
+
     // What spending would do, or why it cannot be done. Quotablet names the reset whenever OMP names one, so OMP spends that one or none.
     var offer: Result<SavedResetOffer, SavedResetError> {
         guard redeemable > 0 else {
-            return .failure(.refused(obstacle.map { "No saved reset can be used now: \($0)." } ?? "No saved reset can be used now."))
+            return .failure(.refused(obstacle.map { "No saved reset can be used now: \(UsageFormatting.sentence($0))" } ?? "No saved reset can be used now."))
         }
         let credit = credits.first { $0.id == nextCreditID } ?? credits.first(where: \.isUsable)
         return .success(SavedResetOffer(
             target: "\(provider)/\(credentialID)\(nextCreditID.map { ":\($0)" } ?? "")",
             available: available,
-            clears: (credit?.clears ?? []).map { $0.split(separator: ":").dropFirst().joined(separator: " ") }.filter { !$0.isEmpty },
+            clears: (credit?.clears ?? []).map(UsageFormatting.inWords(windowID:)).filter { !$0.isEmpty },
             expiresAt: credit?.expiresAt
         ))
     }
@@ -130,19 +137,24 @@ struct SavedResetOffer: Equatable, Sendable {
     // What `omp usage reset` takes, such as "openai-codex/3".
     let target: String
     let available: Int
-    // Window names such as "5h". Empty when the provider does not say.
+    // Window names in words, such as "5-hour". Empty when the provider does not say.
     let clears: [String]
     let expiresAt: Date?
 
-    // What the user should know before a spend that cannot be undone.
+    // The last thing to read before a spend, so it stands apart from the explanation.
+    static let warning = "A used reset cannot be taken back."
+
+    // What the reset would do and what the user would have without it. The times are in words, because a voice reads "7d" as two letters.
     func explanation(clearsAt: Date?, now: Date) -> [String] {
         var lines = [clears.isEmpty ? "The provider decides which limits it clears." : "It clears the \(UsageFormatting.list(clears)) limit\(clears.count == 1 ? "" : "s")."]
-        if case .remaining(let compact, _) = UsageFormatting.countdown(to: clearsAt, now: now) {
-            lines.append("Without it, the account is back in \(compact).")
+        switch UsageFormatting.countdown(to: clearsAt, now: now) {
+        case .remaining(_, let words): lines.append("Without it, the account is back in \(words).")
+        case .passed: lines.append("Its reset time has passed, so it may be back already. Refresh before you use one.")
+        case .unknown: break
         }
-        var stock = "\(available) saved"
-        if case .remaining(let compact, _) = UsageFormatting.countdown(to: expiresAt, now: now) { stock += ", and this one expires in \(compact)" }
-        lines.append("\(stock). A used reset cannot be taken back.")
+        var stock = "You have \(UsageFormatting.savedResets(available))."
+        if case .remaining(_, let words) = UsageFormatting.countdown(to: expiresAt, now: now) { stock += " \(available == 1 ? "It" : "This one") expires in \(words)." }
+        lines.append(stock)
         return lines
     }
 }

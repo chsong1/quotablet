@@ -207,12 +207,13 @@ final class AccountBadgeTests: XCTestCase {
         ])
 
         XCTAssertEqual(page.accounts.map(\.number), [1, 2, 3, 4, 5])
-        XCTAssertEqual(page.accountsByUrgency.map(\.number), [2, 3, 4, 1, 5])
+        // The healthy ones come last, and the one with the most room leads them.
+        XCTAssertEqual(page.accountsByUrgency.map(\.number), [2, 3, 5, 1, 4])
         XCTAssertEqual(
             page.accountsByUrgency.map { $0.badgeCompany(revealingIdentifiers: true) },
-            [.gmail, .suresoft, nil, .suresoft, .suresoft]
+            [.gmail, .suresoft, .suresoft, .suresoft, nil]
         )
-        XCTAssertEqual(page.accountsByUrgency.filter { $0.badgeCompany(revealingIdentifiers: true) == .suresoft }.map(\.number), [3, 1, 5])
+        XCTAssertEqual(page.accountsByUrgency.filter { $0.badgeCompany(revealingIdentifiers: true) == .suresoft }.map(\.number), [3, 5, 1])
         XCTAssertEqual(page.accountsByUrgency.filter { $0.badgeCompany(revealingIdentifiers: true) == .gmail }.map(\.number), [2])
         XCTAssertEqual(page.accountsByUrgency.compactMap { $0.badgeCompany(revealingIdentifiers: false) }, [])
     }
@@ -312,6 +313,64 @@ final class AccountBadgeTests: XCTestCase {
                 )
             ]
         )
+    }
+}
+
+final class ProviderPageLayoutTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testATimeStandsUnderItsPercentOnceTheColumnsAreTooNarrowForBoth() {
+        func isStacked(showsSymbols: Bool) -> [Bool] {
+            (1...5).map { WindowColumns((1...$0).map(String.init), showsSymbols: showsSymbols).isStacked }
+        }
+
+        XCTAssertEqual(isStacked(showsSymbols: false), [false, false, false, true, true])
+        // The symbol before a percent takes the room of a column.
+        XCTAssertEqual(isStacked(showsSymbols: true), [false, false, true, true, true])
+        // Under the percent a whole time fits as long as there are five columns at most.
+        XCTAssertEqual((4...7).map { WindowColumns((1...$0).map(String.init), showsSymbols: false).isNarrow }, [false, false, true, true])
+    }
+
+    @MainActor
+    func testFiveAccountsWithThreeWindowsAndASignedOutOneFitWithoutScrolling() throws {
+        let six = try heights(accounts: 5, signedOut: 1)
+        let nine = try heights(accounts: 8, signedOut: 1)
+
+        XCTAssertLessThanOrEqual(six.rows, six.visible)
+        XCTAssertGreaterThan(nine.rows, nine.visible)
+    }
+
+    // How high the rows of a page are, and how much of that shows. Every account has a name and something to say beside it.
+    @MainActor
+    private func heights(accounts: Int, signedOut: Int) throws -> (rows: CGFloat, visible: CGFloat) {
+        let reports = (1...accounts).map { number in
+            Fixture.claude(
+                "acct-\(number)", email: "person.\(number)@example.com", fiveHour: 40, fiveHourResets: now.addingTimeInterval(7_200),
+                week: 80, weekResets: now.addingTimeInterval(5 * 86_400), fable: 30, fetchedAt: now
+            )
+        }
+        let problems = (0..<signedOut).map { _ in
+            AccountProblem(
+                provider: "anthropic", kind: .disconnected, privateDisplayLabel: "person@example.com", reason: "Refresh token not found or invalid",
+                since: now.addingTimeInterval(-7_200)
+            )
+        }
+        let snapshot = UsageSnapshot(generatedAt: now, reportDrafts: reports, accountProblems: problems)
+        let page = ProviderPage(
+            detail: try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: now)), tone: .tone(for: "anthropic"), logos: .empty, now: now,
+            showsAccountLabels: true, isSigningIn: false, history: nil,
+            actions: ProviderActions(back: {}, uncover: {}, toggleAccountLabels: {}, signIn: {}, requestReset: { _ in }, loadHistory: nil), namespace: nil,
+            startsWithText: false, subtitle: { Text("80% used") }, controls: { EmptyView() }
+        )
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: PanelMetrics.size), styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: page.frame(width: PanelMetrics.size.width, height: PanelMetrics.size.height))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func scrollView(in view: NSView) -> NSScrollView? {
+            view as? NSScrollView ?? view.subviews.lazy.compactMap(scrollView).first
+        }
+        let scroll = try XCTUnwrap(scrollView(in: host))
+        return (try XCTUnwrap(scroll.documentView).frame.height, scroll.contentView.bounds.height)
     }
 }
 

@@ -51,11 +51,12 @@ struct RoundedSquareGeometry: Equatable, Sendable {
 
 // The menu bar image. Two styles draw each provider's logo beside the used share of its combined limit, as a percent or as a small bar.
 // The third draws one flower for all providers and how many accounts are ready. A provider with no logo file gets a lettered badge that fills as
-// the share grows.
+// the share grows. Once every account of a provider is out, a red time until the first is back, or a full red bar, takes the place of its share.
 //
 // A logo is drawn exactly as its file provides it, trimmed to its artwork and scaled to one height. It is never
 // tinted, dimmed, masked or outlined, because the brands forbid altering their marks. Only the text beside it
-// says that a provider's data is stale, and a red dot after the text says that one of its accounts has a problem.
+// says that a provider's data is stale, and a red dot after the text says that one of its accounts must sign in again.
+// An account that only lacks usage data asks for nothing, so it draws no dot, as it draws no red mark on the panel.
 enum ProviderMenuBarRenderer {
     private static let height: CGFloat = 16
     private static let logoHeight: CGFloat = 15
@@ -94,7 +95,9 @@ enum ProviderMenuBarRenderer {
         let figure: Figure
         let figureWidth: CGFloat
         let figureGap: CGFloat
-        let hasProblem: Bool
+        let needsSignIn: Bool
+        // No account of the provider can work now.
+        let isOut: Bool
     }
 
     private struct Placement: Sendable {
@@ -103,7 +106,7 @@ enum ProviderMenuBarRenderer {
         let originX: CGFloat
         let markWidth: CGFloat
         let figureX: CGFloat
-        // Where the problem dot starts. Nil when no account of the provider has a problem.
+        // Where the red dot starts. Nil when no account of the provider must sign in.
         let dotX: CGFloat?
     }
 
@@ -112,9 +115,9 @@ enum ProviderMenuBarRenderer {
         let width: CGFloat
     }
 
-    static func image(for providers: [ProviderUsage], style: MenuBarStyle = .full, logos: ProviderLogoCatalog) -> NSImage {
+    static func image(for providers: [ProviderUsage], style: MenuBarStyle = .full, logos: ProviderLogoCatalog, now: Date) -> NSImage {
         if style == .summary { return summaryImage(for: providers) }
-        let items = providers.map { item(for: $0, style: style) }
+        let items = providers.map { item(for: $0, style: style, now: now) }
         let onDark = arrange(items, appearance: .dark, logos: logos)
         let onLight = arrange(items, appearance: .light, logos: logos)
         // The two differ only when a provider's dark and light files have different shapes. The image fits the wider one.
@@ -128,13 +131,16 @@ enum ProviderMenuBarRenderer {
         let readiness = providers.map(\.readiness).reduce(.none, +)
         let text = readiness.known == 0 ? UsageFormatting.usedPercent(nil) : "\(readiness.ready)/\(readiness.known)"
         let lit = litPetals(readiness)
-        let isStale = !providers.isEmpty && providers.allSatisfy(\.isStale)
-        let hasProblem = providers.contains { $0.problemCount > 0 }
+        // A provider whose accounts say nothing adds nothing to the count, so it does not date it either.
+        let counted = providers.filter { $0.readiness.known > 0 }
+        let isStale = !counted.isEmpty && counted.allSatisfy(\.isStale)
+        let needsSignIn = providers.contains { $0.disconnectedCount > 0 }
         let textX = height + logoTextGap
         let textEnd = (textX + advance(of: text, font: textFont())).rounded(.up)
-        return image(width: hasProblem ? textEnd + problemDotGap + problemDotDiameter : textEnd) { appearance, context in
+        return image(width: needsSignIn ? textEnd + problemDotGap + problemDotDiameter : textEnd) { appearance, context in
             let inks = Inks(appearance)
             let ink = isStale ? inks.quiet : inks.text
+            let isOut = readiness.known > 0 && readiness.ready == 0
             let flower = FlowerGeometry(petalCount: summaryPetals, diameter: height)
             context.setShouldAntialias(true)
             context.saveGState()
@@ -147,8 +153,8 @@ enum ProviderMenuBarRenderer {
                 context.fillPath()
             }
             context.restoreGState()
-            drawText(text, at: textX, color: ink, in: context)
-            if hasProblem { drawProblemDot(at: textEnd + problemDotGap, color: inks.problem, in: context) }
+            drawText(text, at: textX, color: inks.figure(isStale: isStale, isOut: isOut), in: context)
+            if needsSignIn { drawProblemDot(at: textEnd + problemDotGap, color: inks.problem, in: context) }
         }
     }
 
@@ -176,18 +182,20 @@ enum ProviderMenuBarRenderer {
         return image
     }
 
-    private static func item(for usage: ProviderUsage, style: MenuBarStyle) -> Item {
-        let text = UsageFormatting.usedPercent(usage.usedFraction)
+    private static func item(for usage: ProviderUsage, style: MenuBarStyle, now: Date) -> Item {
+        let text = usage.menuBarFigure(now: now)
         let isCompact = style == .compact
         return Item(
             provider: usage.provider,
             letter: ProviderRegistry.badgeLetter(for: usage.provider),
             usedFraction: usage.usedFraction,
             isStale: usage.isStale,
-            figure: isCompact ? .bar(usage.usedFraction) : .text(text),
+            // A provider with nothing left has a full bar, whatever its share is.
+            figure: isCompact ? .bar(usage.isOut ? 1 : usage.usedFraction) : .text(text),
             figureWidth: isCompact ? barSize.width : advance(of: text, font: textFont()),
             figureGap: isCompact ? logoBarGap : logoTextGap,
-            hasProblem: usage.problemCount > 0
+            needsSignIn: usage.disconnectedCount > 0,
+            isOut: usage.isOut
         )
     }
 
@@ -201,25 +209,32 @@ enum ProviderMenuBarRenderer {
             let figureX = (originX + markWidth + item.figureGap).rounded(.up)
             let figureEnd = (figureX + item.figureWidth).rounded(.up)
             // The dot follows the figure, so a provider with a problem keeps its logo and its figure where they were.
-            let dotX = item.hasProblem ? figureEnd + problemDotGap : nil
+            let dotX = item.needsSignIn ? figureEnd + problemDotGap : nil
             placements.append(Placement(item: item, logo: logo, originX: originX, markWidth: markWidth, figureX: figureX, dotX: dotX))
             originX = (dotX.map { $0 + problemDotDiameter } ?? figureEnd) + providerGap
         }
         return Arrangement(placements: placements, width: placements.isEmpty ? 0 : originX - providerGap)
     }
 
-    // The system colors an appearance gives the figures, the stale ones, and the problem dot.
+    // The colors an appearance gives the figures, the stale ones, those of a provider that is out, and the problem dot.
     private struct Inks {
         private(set) var text = CGColor(gray: 0, alpha: 1)
         private(set) var quiet = CGColor(gray: 0, alpha: 1)
         private(set) var problem = CGColor(gray: 0, alpha: 1)
+        private(set) var out = CGColor(gray: 0, alpha: 1)
 
         init(_ appearance: NSAppearance) {
             appearance.performAsCurrentDrawingAppearance {
                 text = NSColor.labelColor.cgColor
                 quiet = NSColor.secondaryLabelColor.cgColor
                 problem = NSColor.systemRed.cgColor
+                out = StatusInk.nsColor(for: .exhausted).cgColor
             }
+        }
+
+        // An old figure says too little about now to alarm anyone.
+        func figure(isStale: Bool, isOut: Bool) -> CGColor {
+            isStale ? quiet : isOut ? out : text
         }
     }
 
@@ -233,7 +248,7 @@ enum ProviderMenuBarRenderer {
             } else {
                 drawBadge(placement.item, at: placement.originX, ink: inks.text, in: context)
             }
-            let ink = placement.item.isStale ? inks.quiet : inks.text
+            let ink = inks.figure(isStale: placement.item.isStale, isOut: placement.item.isOut)
             switch placement.item.figure {
             case .text(let text): drawText(text, at: placement.figureX, color: ink, in: context)
             case .bar(let fraction): drawBar(fraction, at: placement.figureX, ink: ink, in: context)
@@ -265,11 +280,14 @@ enum ProviderMenuBarRenderer {
         context.addPath(capsule(track))
         context.fillPath()
         guard fraction > 0 else { return }
-        // The rounded ends need the bar's width, so a small share still shows as a dot.
-        let filled = max(barSize.height * CGFloat(min(fraction, 1)), barSize.width)
+        // The track's own shape cuts the fill, so a small share stays small. One point is the least that still shows.
+        let filled = max(barSize.height * CGFloat(min(fraction, 1)), 1)
+        context.saveGState()
+        context.addPath(capsule(track))
+        context.clip()
         context.setFillColor(ink)
-        context.addPath(capsule(CGRect(x: track.minX, y: track.minY, width: track.width, height: filled)))
-        context.fillPath()
+        context.fill(CGRect(x: track.minX, y: track.minY, width: track.width, height: filled))
+        context.restoreGState()
     }
 
     private static func drawBadge(_ item: Item, at originX: CGFloat, ink: CGColor, in context: CGContext) {

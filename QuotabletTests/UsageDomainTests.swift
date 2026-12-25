@@ -52,15 +52,11 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(percentage.displayedRemaining, 62)
     }
 
-    func testProviderAgeCrossesStaleBoundaryWithoutRefreshing() {
-        let freshness = UsageFreshness(
-            origin: .live,
-            fetchedAt: timestamp,
-            refreshStatus: .idle
-        )
+    func testAReportGoesStaleAfterFifteenMinutesWithoutAnyRefresh() {
+        let report = UsageSnapshot(generatedAt: timestamp, reportDrafts: [report(accountID: "acct-a", fetchedAt: timestamp)]).reports[0]
 
-        XCTAssertFalse(freshness.isStale(at: timestamp.addingTimeInterval(899)))
-        XCTAssertTrue(freshness.isStale(at: timestamp.addingTimeInterval(900)))
+        XCTAssertFalse(report.isStale(at: timestamp.addingTimeInterval(899)))
+        XCTAssertTrue(report.isStale(at: timestamp.addingTimeInterval(900)))
     }
 
     func testUrgencyFollowsOMPStatusAndAKnownEmptyQuota() {
@@ -399,7 +395,7 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(isStale([(3_600, nil), (3_600, nil)]), false)
     }
 
-    func testAProviderPageMarksTheStaleAccountWhileTheProviderStaysFresh() throws {
+    func testAProviderPageDatesTheStaleAccountWhileTheProviderStaysFresh() throws {
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(accountID: "claude-a", fetchedAt: timestamp.addingTimeInterval(-3_600), quotas: [quota(id: "weekly", windowID: "7d", label: "Claude 7 Day", remainingPercent: 40)]),
             report(accountID: "claude-b", quotas: [quota(id: "weekly", windowID: "7d", label: "Claude 7 Day", remainingPercent: 60)])
@@ -409,7 +405,8 @@ final class UsageDomainTests: XCTestCase {
 
         XCTAssertFalse(detail.usage.isStale)
         XCTAssertEqual(detail.accounts.map(\.isStale), [true, false])
-        XCTAssertTrue(detail.hasStaleAccount)
+        XCTAssertEqual(detail.accounts.map { $0.dataAge(now: timestamp)?.compact }, ["1h old", nil])
+        XCTAssertEqual(detail.accounts[0].dataAge(now: timestamp.addingTimeInterval(300))?.spoken, "1 hour 5 minutes old")
     }
 
     func testEachProviderSpeaksItsCombinedUsageAndHowManyAccountsItCovers() {
@@ -426,8 +423,8 @@ final class UsageDomainTests: XCTestCase {
     func testUsedPercentRoundsToWholeDigitsAndDashesWhatIsUnknown() {
         XCTAssertEqual(UsageFormatting.usedPercent(0.79), "79%")
         XCTAssertEqual(UsageFormatting.usedPercent(0.9367), "94%")
-        XCTAssertEqual(UsageFormatting.usedPercent(0.004), "0%")
-        XCTAssertEqual(UsageFormatting.usedPercent(0.006), "1%")
+        XCTAssertEqual(UsageFormatting.usedPercent(0.004), "<1%")
+        XCTAssertEqual(UsageFormatting.usedPercent(0.996), "99%")
         XCTAssertEqual(UsageFormatting.usedPercent(1), "100%")
         XCTAssertEqual(UsageFormatting.usedPercent(1.7), "100%")
         XCTAssertEqual(UsageFormatting.usedPercent(-0.2), "0%")
@@ -483,9 +480,9 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(countdown(minutes: 5_700), .remaining(compact: "3d 23h", spoken: "3 days 23 hours"))
         XCTAssertEqual(countdown(minutes: 0.5), .remaining(compact: "1m", spoken: "1 minute"))
         XCTAssertEqual(countdown(minutes: 59), .remaining(compact: "59m", spoken: "59 minutes"))
-        XCTAssertEqual(countdown(minutes: 60), .remaining(compact: "1h 0m", spoken: "1 hour"))
+        XCTAssertEqual(countdown(minutes: 60), .remaining(compact: "1h", spoken: "1 hour"))
         XCTAssertEqual(countdown(minutes: 61), .remaining(compact: "1h 1m", spoken: "1 hour 1 minute"))
-        XCTAssertEqual(countdown(minutes: 1_440), .remaining(compact: "1d 0h", spoken: "1 day"))
+        XCTAssertEqual(countdown(minutes: 1_440), .remaining(compact: "1d", spoken: "1 day"))
         XCTAssertEqual(UsageFormatting.countdown(to: nil, now: timestamp), .unknown)
         XCTAssertEqual(countdown(minutes: -1), .passed)
         XCTAssertEqual(countdown(minutes: 0), .passed)
@@ -562,10 +559,8 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(attention["cursor"], ProviderAttention(exhaustedAccounts: 0, nearLimitAccounts: 0))
         // The scoped quota leaves the account unmeasured, and the account still counts.
         XCTAssertEqual(attention["xai-oauth"], ProviderAttention(exhaustedAccounts: 1, nearLimitAccounts: 0))
-        XCTAssertEqual(attention["anthropic"]?.badge, AttentionBadge(status: .exhausted, count: 1))
-        XCTAssertEqual(attention["openai-codex"]?.badge, AttentionBadge(status: .nearLimit, count: 1))
-        XCTAssertNil(try XCTUnwrap(attention["cursor"]).badge)
-        XCTAssertEqual(attention["anthropic"]?.spokenParts, ["1 exhausted", "2 near limit"])
+        XCTAssertEqual(attention["anthropic"]?.spokenParts, ["1 out", "2 near limit"])
+        XCTAssertEqual(attention["cursor"]?.spokenParts, [])
     }
 
     func testEachAccountsPetalUsesTheQuotaTheProvidersFigureCountsForIt() throws {
@@ -731,20 +726,36 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(windows.map(\.resetsAt), [later(hours: 20), nil, nil, nil])
     }
 
-    func testAWindowReadsItsPercentAndCountdownOrOnlyTheCountdownWhenExhausted() {
+    func testAWindowReadsItsPercentOrOutBesideTheTimeUntilItsReset() {
         func reading(used: Double?, urgency: QuotaUrgency?, resetsInHours: Double?) -> WindowReading {
             WindowEntry(name: WindowName(short: "7d", spoken: "7 day"), usedFraction: used, urgency: urgency, resetsAt: resetsInHours.map { later(hours: $0) })
                 .reading(now: timestamp)
         }
 
-        XCTAssertEqual(reading(used: 0.91, urgency: .nearLimit, resetsInHours: 95), .used(percent: "91%", resetsIn: "3d 23h"))
-        XCTAssertEqual(reading(used: 0.4, urgency: nil, resetsInHours: 5), .used(percent: "40%", resetsIn: "5h 0m"))
-        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: 50), .exhausted(resetsIn: "2d 2h"))
-        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: nil), .used(percent: "100%", resetsIn: nil))
-        XCTAssertEqual(reading(used: 0, urgency: nil, resetsInHours: nil), .used(percent: "0%", resetsIn: nil))
-        XCTAssertEqual(reading(used: nil, urgency: nil, resetsInHours: nil), .used(percent: "—", resetsIn: nil))
-        XCTAssertEqual(reading(used: 0.4, urgency: nil, resetsInHours: -1), .used(percent: "40%", resetsIn: "Recheck"))
-        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: -1), .exhausted(resetsIn: "Recheck"))
+        XCTAssertEqual(reading(used: 0.91, urgency: .nearLimit, resetsInHours: 95), WindowReading(figure: "91%", time: "3d 23h", phrase: "resets in 3d 23h"))
+        XCTAssertEqual(reading(used: 0.4, urgency: nil, resetsInHours: 5), WindowReading(figure: "40%", time: "5h", phrase: "resets in 5h"))
+        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: 50), WindowReading(figure: "Out", time: "2d 2h", phrase: "back in 2d 2h"))
+        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: nil), WindowReading(figure: "Out", time: nil, phrase: nil))
+        XCTAssertEqual(reading(used: 0, urgency: nil, resetsInHours: nil), WindowReading(figure: "0%", time: nil, phrase: nil))
+        XCTAssertEqual(reading(used: nil, urgency: nil, resetsInHours: nil), WindowReading(figure: "–", time: nil, phrase: nil))
+        // No report says yet that a window is back, so a time that has passed says only that it is due.
+        XCTAssertEqual(reading(used: 0.4, urgency: nil, resetsInHours: -1), WindowReading(figure: "40%", time: "due", phrase: "due to reset"))
+        XCTAssertEqual(reading(used: 1, urgency: .exhausted, resetsInHours: -1), WindowReading(figure: "Out", time: "due back", phrase: "due back"))
+        XCTAssertEqual([95, 0.5, -1, nil].map { reading(used: 1, urgency: .exhausted, resetsInHours: $0).briefTime }, ["3d", "30m", "due", nil])
+    }
+
+    func testAWindowSpeaksInWordsAndAdmitsWhatNoReportHasConfirmed() {
+        func spoken(used: Double?, urgency: QuotaUrgency?, resetsInHours: Double?) -> String {
+            WindowEntry(name: WindowName(short: "5h", spoken: "5 hour"), usedFraction: used, urgency: urgency, resetsAt: resetsInHours.map { later(hours: $0) })
+                .spokenSummary(now: timestamp)
+        }
+
+        XCTAssertEqual(spoken(used: 1, urgency: .exhausted, resetsInHours: 0.8), "5 hour out, back in 48 minutes")
+        XCTAssertEqual(spoken(used: 1, urgency: .exhausted, resetsInHours: -1), "5 hour out, due back, not confirmed yet")
+        XCTAssertEqual(spoken(used: 0.4, urgency: nil, resetsInHours: -1), "5 hour 40% used, due to reset, not confirmed yet")
+        // A voice skips the sign of "<1%", and "usage unknown" says more than a dash.
+        XCTAssertEqual(spoken(used: 0.004, urgency: nil, resetsInHours: nil), "5 hour under 1 percent used")
+        XCTAssertEqual(spoken(used: nil, urgency: nil, resetsInHours: nil), "5 hour usage unknown")
     }
 
     func testRowsShareOneColumnForEachWindowNameInTheOrderTheyFirstAppear() throws {
@@ -786,17 +797,44 @@ final class UsageDomainTests: XCTestCase {
         )
         XCTAssertEqual(
             accounts[1].accessibilityLabel(accountLabel: "person@example.invalid", now: timestamp),
-            "person@example.invalid, near limit, 7 day 91% used, resets in 3 days 23 hours, "
+            "person@example.invalid, account 2, near limit, 7 day 91% used, resets in 3 days 23 hours, "
                 + "runs out in 7 hours 13 minutes at this pace, 3 days 15 hours before the reset; 5 hour 0% used; 7 day Fable 78% used"
         )
         XCTAssertEqual(
             accounts[2].accessibilityLabel(accountLabel: "Account 3", now: timestamp),
-            "Account 3, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used; 7 day Fable 78% used, stale"
+            "Account 3, near limit, 7 day 91% used, resets in 3 days 23 hours; 5 hour 0% used; 7 day Fable 78% used, data 1 hour old"
         )
         XCTAssertEqual(
             accounts[3].accessibilityLabel(accountLabel: "Account 4", now: timestamp),
-            "Account 4, exhausted, 7 day 100% used, resets in 2 days 2 hours; 7 day Fable 91% used; 5 hour 0% used"
+            "Account 4, out, 7 day out, back in 2 days 2 hours; 7 day Fable 91% used; 5 hour 0% used"
         )
+    }
+
+    func testOnlyAnAccountThatSharesItsPageSpeaksItsNumberBesideItsName() throws {
+        let alone = UsageSnapshot(generatedAt: timestamp, reportDrafts: [report(accountID: "claude-a", label: "person@example.invalid")])
+        let besideAProblem = UsageSnapshot(
+            generatedAt: timestamp,
+            reportDrafts: [report(accountID: "claude-a", label: "person@example.invalid")],
+            accountProblems: [RealisticFixture.problem(label: "second@example.invalid")]
+        )
+        func label(_ snapshot: UsageSnapshot) throws -> String {
+            let account = try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: timestamp)).accounts[0]
+            return account.accessibilityLabel(accountLabel: account.label(revealing: true), now: timestamp)
+        }
+
+        XCTAssertEqual(try label(alone), "person@example.invalid, 5 hour 20% used")
+        XCTAssertEqual(try label(besideAProblem), "person@example.invalid, account 1, 5 hour 20% used")
+    }
+
+    func testAnAccountWithoutANameOfItsOwnKeepsItsNumberWhetherNamesShowOrNot() throws {
+        let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
+            report(accountID: "claude-a", label: "person@example.invalid"), report(accountID: nil), report(accountID: nil)
+        ])
+
+        let accounts = try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: timestamp)).accounts
+
+        XCTAssertEqual(accounts.map { $0.label(revealing: true) }, ["person@example.invalid", "Account 2", "Account 3"])
+        XCTAssertEqual(accounts.map { $0.label(revealing: false) }, ["Account 1", "Account 2", "Account 3"])
     }
 
     func testThePanelRouteFallsBackToTheFlowerWhenItsProviderLeavesTheSnapshot() {
@@ -835,7 +873,7 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertNil(snapshot.providerDetail(of: "openai-codex", now: timestamp))
     }
 
-    func testAProviderPageListsEachProblemAccountInOMPOrderAndNumbersThemWithinTheirKind() throws {
+    func testAProviderPageListsEachProblemAccountUnderItsAccountNumber() throws {
         let since = timestamp.addingTimeInterval(-(3 * 3_600 + 12 * 60))
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [], accountProblems: [
             RealisticFixture.problem(.disconnected, reason: "Refresh token not found or invalid", since: since),
@@ -848,23 +886,43 @@ final class UsageDomainTests: XCTestCase {
         let labels = detail.problems.map { $0.label(revealing: false) }
 
         XCTAssertTrue(detail.accounts.isEmpty)
-        XCTAssertEqual(detail.usage.usedText, "—")
+        XCTAssertNil(detail.usage.usedText)
         XCTAssertEqual(detail.problems.map(\.number), [1, 2, 3])
-        XCTAssertEqual(labels, ["Disconnected account 1", "Account without usage data", "Disconnected account 2"])
-        XCTAssertEqual(detail.problems.map { $0.label(revealing: true) }, ["Disconnected account 1", "second@example.invalid", "third@example.invalid"])
-        XCTAssertEqual(detail.problems.map { $0.sinceText(now: timestamp) }, ["since 3h 12m ago", nil, nil])
+        XCTAssertEqual(labels, ["Account 1", "Account 2", "Account 3"])
+        XCTAssertEqual(detail.problems.map { $0.label(revealing: true) }, ["Account 1", "second@example.invalid", "third@example.invalid"])
+        XCTAssertEqual(detail.problems.map { $0.lines(now: timestamp) }, [
+            ["Signed out 3h 12m ago", "Refresh token not found or invalid"], ["Signed in, but OMP returned no usage"], ["Sign in to see its usage"]
+        ])
         XCTAssertEqual(
             detail.problems[0].accessibilityLabel(label: labels[0], now: timestamp),
-            "Disconnected account 1, Refresh token not found or invalid, since 3h 12m ago, Sign in again in OMP"
+            "Account 1, Signed out 3 hours 12 minutes ago, Refresh token not found or invalid"
         )
-        XCTAssertEqual(
-            detail.problems[1].accessibilityLabel(label: labels[1], now: timestamp),
-            "Account without usage data, Signed in, but OMP returned no usage"
-        )
+        XCTAssertEqual(detail.problems[1].accessibilityLabel(label: labels[1], now: timestamp), "Account 2, Signed in, but OMP returned no usage")
         XCTAssertEqual(
             detail.problems[2].accessibilityLabel(label: "third@example.invalid", now: timestamp),
-            "third@example.invalid, Sign in again in OMP"
+            "third@example.invalid, account 3, Sign in to see its usage"
         )
+    }
+
+    func testAProblemRowNamesTheToolThatReportsItsProvider() throws {
+        let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [], accountProblems: [RealisticFixture.problem(.noUsageData, provider: "antigravity")])
+
+        let problem = try XCTUnwrap(snapshot.providerDetail(of: "antigravity", now: timestamp)).problems[0]
+
+        XCTAssertEqual(problem.lines(now: timestamp), ["Signed in, but Antigravity CLI returned no usage"])
+        // The provider has no other account, so its name says which one this is.
+        XCTAssertEqual(problem.accessibilityLabel(label: "person@example.invalid", now: timestamp), "person@example.invalid, Signed in, but Antigravity CLI returned no usage")
+    }
+
+    func testAnAccountWhoseReportHoldsNothingSaysSoLikeOneWithoutAReport() throws {
+        let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
+            report(accountID: "claude-a", quotas: []), report(accountID: "claude-b", quotas: [quota(id: "session", remainingPercent: 70)])
+        ])
+
+        let accounts = try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: timestamp)).accounts
+
+        XCTAssertEqual(accounts.map(\.emptyHint), ["Signed in, but OMP returned no usage", nil])
+        XCTAssertEqual(accounts[0].accessibilityLabel(accountLabel: "Account 1", now: timestamp), "Account 1, Signed in, but OMP returned no usage")
     }
 
     func testAProblemRowSaysJustNowWhenOMPDisabledTheAccountUnderAMinuteAgo() throws {
@@ -875,10 +933,10 @@ final class UsageDomainTests: XCTestCase {
 
         let problems = try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: timestamp)).problems
 
-        XCTAssertEqual(problems.map { $0.sinceText(now: timestamp) }, ["since just now", "since just now"])
+        XCTAssertEqual(problems.map { $0.lines(now: timestamp) }, [["Signed out just now"], ["Signed out just now"]])
     }
 
-    func testAnAccountRowSpeaksItsResetCreditsAfterEverythingElse() throws {
+    func testAnAccountRowSpeaksItsSavedResetsAfterEverythingElse() throws {
         let session = quota(id: "session", remainingPercent: 70)
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(accountID: "claude-a", quotas: [session]),
@@ -892,14 +950,14 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(accounts.map(\.resetCredits), [nil, nil, ResetCredits(available: 1), ResetCredits(available: 2)])
         XCTAssertEqual(accounts[0].accessibilityLabel(accountLabel: "Account 1", now: timestamp), "Account 1, 5 hour 30% used")
         XCTAssertEqual(accounts[1].accessibilityLabel(accountLabel: "Account 2", now: timestamp), "Account 2, 5 hour 30% used")
-        XCTAssertEqual(accounts[2].accessibilityLabel(accountLabel: "Account 3", now: timestamp), "Account 3, 5 hour 30% used, 1 reset credit available")
+        XCTAssertEqual(accounts[2].accessibilityLabel(accountLabel: "Account 3", now: timestamp), "Account 3, 5 hour 30% used, 1 saved reset")
         XCTAssertEqual(
             accounts[3].accessibilityLabel(accountLabel: "Account 4", now: timestamp),
-            "Account 4, 5 hour 30% used, stale, 2 reset credits available"
+            "Account 4, 5 hour 30% used, data 1 hour old, 2 saved resets"
         )
     }
 
-    func testResetCreditsSayWhatCanBeSpentNowAndWhenTheSoonestExpires() throws {
+    func testSavedResetsSayWhatCanBeUsedNowAndWhenTheNextExpires() throws {
         let session = quota(id: "session", remainingPercent: 70)
         let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
             report(
@@ -913,10 +971,10 @@ final class UsageDomainTests: XCTestCase {
 
         let accounts = try XCTUnwrap(snapshot.providerDetail(of: "anthropic", now: timestamp)).accounts
 
-        XCTAssertEqual(accounts.map { $0.accessibilityLabel(accountLabel: "Account", now: timestamp) }, [
-            "Account, 5 hour 30% used, 2 reset credits available, 1 usable now, soonest expires in 2 days",
-            "Account, 5 hour 30% used, 2 reset credits available, none usable now",
-            "Account, 5 hour 30% used, 1 reset credit available, soonest reset expired"
+        XCTAssertEqual(accounts.map { $0.accessibilityLabel(accountLabel: $0.label(revealing: false), now: timestamp) }, [
+            "Account 1, 5 hour 30% used, 2 saved resets, 1 usable now, the next expires in 2 days",
+            "Account 2, 5 hour 30% used, 2 saved resets, none usable now",
+            "Account 3, 5 hour 30% used, 1 saved reset, the next has expired"
         ])
     }
 
@@ -945,15 +1003,109 @@ final class UsageDomainTests: XCTestCase {
         XCTAssertEqual(text(.noSnapshot(.failed), after: 0), "Refresh failed")
     }
 
-    func testASnapshotsOldestReportIsTheOldestFetchTimeAndNilWhenNoReportSaysWhen() {
-        let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
-            report(accountID: "a", fetchedAt: timestamp.addingTimeInterval(-600)),
-            report(accountID: "b", fetchedAt: timestamp.addingTimeInterval(-7_200)),
-            report(accountID: "c", fetchedAt: timestamp)
-        ])
+    func testTheHeaderDatesTheCurrentFiguresAndNamesTheAccountsThatAreBehindThem() {
+        func status(_ minutesOld: [Double], ompFailed: Bool = false) -> CollectionStatus {
+            let drafts = minutesOld.enumerated().map { index, minutes in report(accountID: "a\(index)", fetchedAt: timestamp.addingTimeInterval(-minutes * 60)) }
+            return CollectionStatus(UsageSnapshot(generatedAt: timestamp, reportDrafts: drafts), origin: .live, ompFailed: ompFailed, now: timestamp)
+        }
 
-        XCTAssertEqual(snapshot.oldestReportFetchedAt, timestamp.addingTimeInterval(-7_200))
-        XCTAssertNil(UsageSnapshot(generatedAt: timestamp, reportDrafts: [], accountProblems: [RealisticFixture.problem()]).oldestReportFetchedAt)
+        XCTAssertEqual(status([3, 0, 14]).text(now: timestamp), "Updated 14m ago")
+        XCTAssertEqual(status([0, 125, 0]).text(now: timestamp), "Updated just now · Claude 2 from 2h 5m ago")
+        XCTAssertEqual(status([0, 125, 0]).spoken(now: timestamp), "Updated just now, Claude 2 from 2 hours 5 minutes ago")
+        XCTAssertEqual(status([0, 125, 40, 0]).text(now: timestamp), "Updated just now · 2 accounts up to 2h 5m old")
+        XCTAssertEqual(status([0, 125, 40, 0]).spoken(now: timestamp), "Updated just now, 2 accounts up to 2 hours 5 minutes old")
+        // With nothing current the oldest figure dates them all, and a failed refresh leaves every one behind.
+        XCTAssertEqual(status([125, 40]).text(now: timestamp), "Updated 2h 5m ago")
+        XCTAssertEqual(status([0, 125, 0], ompFailed: true).text(now: timestamp), "Refresh failed · data from 2h 5m ago")
+    }
+
+    func testAFailedAntigravityLeavesOnlyItsOwnAccountBehindTheOthers() {
+        let old = timestamp.addingTimeInterval(-7_500)
+        let both = UsageSnapshot(generatedAt: timestamp, reportDrafts: [
+            report(accountID: "claude-a"), report(accountID: "claude-b"), report(provider: "antigravity", accountID: "agy-a", fetchedAt: old)
+        ])
+        let alone = UsageSnapshot(generatedAt: timestamp, reportDrafts: [report(provider: "antigravity", accountID: "agy-a", fetchedAt: old)])
+        func text(_ snapshot: UsageSnapshot, of provider: String? = nil, ompFailed: Bool = false, antigravityFailed: Bool = true) -> String {
+            CollectionStatus(snapshot, origin: .live, ompFailed: ompFailed, antigravityFailed: antigravityFailed, provider: provider, now: timestamp).text(now: timestamp)
+        }
+
+        XCTAssertEqual(text(both), "Updated just now · Antigravity from 2h 5m ago")
+        XCTAssertEqual(text(both, of: "anthropic"), "Updated just now")
+        XCTAssertEqual(text(both, of: "antigravity"), "Refresh failed · data from 2h 5m ago")
+        XCTAssertEqual(text(alone), "Refresh failed · data from 2h 5m ago")
+        // OMP's failure says nothing about Antigravity's own page.
+        XCTAssertEqual(text(both, of: "antigravity", ompFailed: true, antigravityFailed: false), "Updated 2h 5m ago")
+    }
+
+    func testASnapshotWithoutAReportTakesTheTimeItWasMade() {
+        let snapshot = UsageSnapshot(generatedAt: timestamp.addingTimeInterval(-180), reportDrafts: [], accountProblems: [RealisticFixture.problem()])
+
+        XCTAssertEqual(CollectionStatus(snapshot, origin: .live, now: timestamp).text(now: timestamp), "Updated 3m ago")
+    }
+
+    func testAPagesLineJoinsTheShareWithItsAgeAndSpeechAddsTheAccountsThatAreReady() throws {
+        let measured = try XCTUnwrap(RealisticFixture.snapshot().providerUsage(now: timestamp).first)
+        let unmeasured = try XCTUnwrap(UsageSnapshot(generatedAt: timestamp, reportDrafts: [], accountProblems: [RealisticFixture.problem()]).providerUsage(now: timestamp).first)
+        let fresh = CollectionStatus.snapshot(.live, dataDate: timestamp.addingTimeInterval(-180), refresh: .idle)
+        let failed = CollectionStatus.snapshot(.live, dataDate: timestamp.addingTimeInterval(-7_500), refresh: .failed)
+
+        XCTAssertEqual(measured.pageLine(fresh, now: timestamp).lines, ["79% used · updated 3m ago", "79% · updated 3m ago", "79% used"])
+        XCTAssertEqual(measured.pageLine(fresh, now: timestamp).spoken, "Claude 79% used across 5 accounts, no account ready, updated 3 minutes ago")
+        // How old the figures are outlasts the share, and what went wrong is the last thing to leave out.
+        XCTAssertEqual(measured.pageLine(failed, now: timestamp).lines, [
+            "79% used · refresh failed · data from 2h 5m ago", "79% · refresh failed · data from 2h 5m ago", "79% · refresh failed · 2h 5m old",
+            "Refresh failed · 2h 5m old", "79% · refresh failed", "Refresh failed"
+        ])
+        XCTAssertEqual(
+            measured.pageLine(failed, now: timestamp).spoken,
+            "Claude 79% used across 5 accounts, no account ready, refresh failed, data from 2 hours 5 minutes ago"
+        )
+        XCTAssertEqual(unmeasured.pageLine(fresh, now: timestamp).lines, ["Updated 3m ago"])
+        XCTAssertEqual(
+            unmeasured.pageLine(failed, now: timestamp).lines, ["Refresh failed · data from 2h 5m ago", "Refresh failed · 2h 5m old", "Refresh failed"]
+        )
+        XCTAssertEqual(measured.pageLine(.noSnapshot(.failed), now: timestamp).lines.last, "Refresh failed")
+        XCTAssertEqual(unmeasured.pageLine(fresh, now: timestamp).spoken, "Claude, 1 account needs sign-in, updated 3 minutes ago")
+    }
+
+    func testAPagesLineSaysHowManyOfItsAccountsAreBehindTheOthers() throws {
+        func line(_ minutesOld: [Double]) throws -> (lines: [String], spoken: String) {
+            let snapshot = UsageSnapshot(generatedAt: timestamp, reportDrafts: minutesOld.enumerated().map { index, minutes in
+                Fixture.claude("\(index)", week: 60, fetchedAt: timestamp.addingTimeInterval(-minutes * 60))
+            })
+            let usage = try XCTUnwrap(snapshot.providerUsage(now: timestamp).first)
+            return usage.pageLine(CollectionStatus(snapshot, origin: .live, provider: "anthropic", now: timestamp), now: timestamp)
+        }
+
+        XCTAssertEqual(
+            try line([0, 125, 20]).lines, ["60% used · 2 accounts up to 2h 5m old", "60% · 2 accounts up to 2h 5m old", "60% · 2 up to 2h 5m old", "60% used"]
+        )
+        XCTAssertEqual(
+            try line([0, 125, 20]).spoken,
+            "Claude 60% used across 3 accounts, all 3 accounts ready, updated just now, 2 accounts up to 2 hours 5 minutes old"
+        )
+        XCTAssertEqual(try line([0, 125]).lines.first, "60% used · 1 account 2h 5m old")
+        // With nothing newer beside them they date the whole page.
+        XCTAssertEqual(try line([125, 20]).lines.first, "60% used · updated 2h 5m ago")
+    }
+
+    func testTheFrontPagesLineCountsWhatIsBehindBeforeItLeavesItOut() {
+        func lines(_ refresh: UsageRefreshStatus, behind name: String? = nil, count: Int = 1) -> [String] {
+            let older = name.map { CollectionStatus.Older(name: $0, count: count, dataDate: timestamp.addingTimeInterval(-7_500)) }
+            let dataDate = refresh == .failed ? timestamp.addingTimeInterval(-7_500) : timestamp
+            return CollectionStatus.snapshot(.live, dataDate: dataDate, refresh: refresh, older: older).lines(now: timestamp)
+        }
+
+        XCTAssertEqual(
+            lines(.idle, behind: "Antigravity"), ["Updated just now · Antigravity from 2h 5m ago", "Updated just now · 1 account 2h 5m old", "Updated just now"]
+        )
+        XCTAssertEqual(
+            lines(.idle, behind: "7 accounts", count: 7), ["Updated just now · 7 accounts up to 2h 5m old", "Updated just now · 7 up to 2h 5m old", "Updated just now"]
+        )
+        XCTAssertEqual(lines(.failed), ["Refresh failed · data from 2h 5m ago", "Refresh failed · 2h 5m old", "Refresh failed"])
+        XCTAssertEqual(lines(.refreshing), ["Refreshing · updated just now", "Refreshing"])
+        XCTAssertEqual(lines(.idle), ["Updated just now"])
+        XCTAssertEqual(CollectionStatus.noSnapshot(.failed).lines(now: timestamp), ["Refresh failed"])
     }
 
     func testOnlyTheGrokNamespaceReadsAsASharedPoolWithProductUsage() {
@@ -1355,86 +1507,6 @@ final class RoundedSquareGeometryTests: XCTestCase {
             }
         }
         return Double(filled) / Double(total)
-    }
-}
-
-final class StatusInkTests: XCTestCase {
-    // The container colors are the opaque panel colors the prototype measured behind each status row, over a black and a gray backdrop.
-    @MainActor
-    func testEachInkReadsAtFourPointFiveToOneOnItsRowInBothAppearances() throws {
-        let containers: [(status: AccountStatus, dark: ColorProbe.RGB, light: ColorProbe.RGB)] = [
-            (.exhausted, ColorProbe.RGB(bytes: 61, 44, 43), ColorProbe.RGB(bytes: 224, 206, 204)),
-            (.partlyExhausted, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
-            (.nearLimit, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
-            (.runsOutEarly, ColorProbe.RGB(bytes: 62, 52, 42), ColorProbe.RGB(bytes: 225, 214, 204)),
-            (.ok, ColorProbe.RGB(bytes: 48, 48, 48), ColorProbe.RGB(bytes: 214, 214, 214))
-        ]
-
-        for container in containers {
-            let ink = StatusInk.nsColor(for: container.status)
-            let dark = ColorProbe.contrast(try ColorProbe.resolve(ink, in: .darkAqua), container.dark)
-            let light = ColorProbe.contrast(try ColorProbe.resolve(ink, in: .aqua), container.light)
-            XCTAssertGreaterThanOrEqual(dark, 4.5, "\(container.status) in the dark appearance")
-            XCTAssertGreaterThanOrEqual(light, 4.5, "\(container.status) in the light appearance")
-        }
-    }
-}
-
-// Reads a color the way the panel draws it, which is resolved in one appearance and as sRGB.
-enum ColorProbe {
-    struct RGB {
-        let red: Double
-        let green: Double
-        let blue: Double
-
-        init(red: Double, green: Double, blue: Double) {
-            self.red = red
-            self.green = green
-            self.blue = blue
-        }
-
-        init(bytes red: Double, _ green: Double, _ blue: Double) {
-            self.init(red: red / 255, green: green / 255, blue: blue / 255)
-        }
-
-        var luminance: Double {
-            func linear(_ value: Double) -> Double {
-                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-            }
-            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
-        }
-
-        var saturation: Double {
-            let high = max(red, green, blue)
-            return high == 0 ? 0 : (high - min(red, green, blue)) / high
-        }
-
-        // In degrees from 0 up to 360. Nil for a gray, which has no hue.
-        var hue: Double? {
-            let high = max(red, green, blue)
-            let spread = high - min(red, green, blue)
-            guard spread > 0 else { return nil }
-            let sector: Double
-            switch high {
-            case red: sector = ((green - blue) / spread).truncatingRemainder(dividingBy: 6)
-            case green: sector = (blue - red) / spread + 2
-            default: sector = (red - green) / spread + 4
-            }
-            let degrees = sector * 60
-            return degrees < 0 ? degrees + 360 : degrees
-        }
-    }
-
-    static func resolve(_ color: NSColor, in name: NSAppearance.Name) throws -> RGB {
-        let appearance = try XCTUnwrap(NSAppearance(named: name))
-        var resolved: NSColor?
-        appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
-        let srgb = try XCTUnwrap(resolved)
-        return RGB(red: Double(srgb.redComponent), green: Double(srgb.greenComponent), blue: Double(srgb.blueComponent))
-    }
-
-    static func contrast(_ first: RGB, _ second: RGB) -> Double {
-        (max(first.luminance, second.luminance) + 0.05) / (min(first.luminance, second.luminance) + 0.05)
     }
 }
 

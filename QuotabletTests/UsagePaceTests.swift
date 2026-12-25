@@ -63,7 +63,7 @@ final class UsagePaceTests: XCTestCase {
 
         XCTAssertEqual(fresh.status, .runsOutEarly)
         XCTAssertEqual(fresh.shortage?.name.short, "7d")
-        XCTAssertEqual(fresh.shortageText(now: now), "7d runs out in 1d 6h, 3d 4h early")
+        XCTAssertEqual(fresh.shortageText(now: now), "7d runs out in 1d 6h")
         XCTAssertEqual(
             fresh.accessibilityLabel(accountLabel: "Account 1", now: now),
             "Account 1, runs out early, 7 day 67% used, resets in 4 days 11 hours, runs out in 1 day 6 hours at this pace, 3 days 4 hours before the reset"
@@ -112,13 +112,15 @@ enum Fixture {
         _ accountID: String?,
         email: String? = nil,
         organizationID: String? = nil,
+        loginIDs: [Int]? = nil,
         fetchedAt: Date = Date(timeIntervalSince1970: 1_800_000_000),
         resetCredits: ResetCredits? = nil,
         _ quotas: [UsageQuotaDraft]
     ) -> UsageReportDraft {
         UsageReportDraft(
             provider: provider,
-            sourceAccount: accountID.map { SourceAccountIdentity(accountID: $0, organizationID: organizationID, projectID: nil) },
+            sourceAccount: accountID == nil && loginIDs == nil
+                ? nil : SourceAccountIdentity(accountID: accountID, organizationID: organizationID, projectID: nil, loginIDs: loginIDs),
             privateDisplayLabel: email,
             fetchedAt: fetchedAt,
             resetCredits: resetCredits,

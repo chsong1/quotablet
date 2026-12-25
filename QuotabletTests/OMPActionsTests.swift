@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import notify
 import XCTest
 
 final class OMPActionsTests: XCTestCase {
@@ -66,13 +67,19 @@ final class OMPActionsTests: XCTestCase {
 
         XCTAssertEqual(offer?.target, "anthropic/5")
         XCTAssertEqual(offer?.explanation(clearsAt: now.addingTimeInterval(2_880), now: now), [
-            "It clears the 5h and 7d fable limits.",
-            "Without it, the account is back in 48m.",
-            "1 saved, and this one expires in 1d 0h. A used reset cannot be taken back."
+            "It clears the 5-hour and 7-day Fable limits.",
+            "Without it, the account is back in 48 minutes.",
+            "You have 1 saved reset. It expires in 1 day."
         ])
         XCTAssertEqual(SavedResetOffer(target: "x/1", available: 2, clears: [], expiresAt: nil).explanation(clearsAt: nil, now: now), [
             "The provider decides which limits it clears.",
-            "2 saved. A used reset cannot be taken back."
+            "You have 2 saved resets."
+        ])
+        // Past its reset time the account may be back, and a used reset would be wasted on it.
+        XCTAssertEqual(SavedResetOffer(target: "x/1", available: 2, clears: ["5-hour"], expiresAt: now.addingTimeInterval(86_400)).explanation(clearsAt: now, now: now), [
+            "It clears the 5-hour limit.",
+            "Its reset time has passed, so it may be back already. Refresh before you use one.",
+            "You have 2 saved resets. This one expires in 1 day."
         ])
     }
 
@@ -105,6 +112,10 @@ final class OMPActionsTests: XCTestCase {
         XCTAssertEqual(agy.arguments, ["login"])
         XCTAssertTrue(omp.script.hasPrefix("#!/bin/zsh\nrm -f -- \"$0\""))
         XCTAssertTrue(omp.script.contains("/it'\\''s omp' 'login' 'openai-codex'"))
+        // What a message names, and what the user can paste into a terminal.
+        XCTAssertEqual(omp.name, "it's omp login openai-codex")
+        XCTAssertEqual(omp.line, "'\(stub.executable.path.replacingOccurrences(of: "'", with: "'\\''"))' login openai-codex")
+        XCTAssertEqual([omp, agy].map(\.endedNotification), ["com.quotablet.sign-in-ended.openai-codex", "com.quotablet.sign-in-ended.antigravity"])
         XCTAssertThrowsError(try SignInCommand(provider: "anthropic", omp: CLIConfiguration(executablePath: "/missing"), antigravity: stub.configuration))
     }
 
@@ -137,6 +148,46 @@ final class OMPActionsTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         XCTAssertEqual(try String(contentsOf: stub.directory.appendingPathComponent("called"), encoding: .utf8), "login\nxai-oauth\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    // However the script ends, the system tells whoever listens. A closed terminal window hangs the script up.
+    func testTheSignInScriptReportsItsEndAlsoWhenItsWindowCloses() async throws {
+        let stub = try StubOMP(#"touch "$(dirname "$0")/started"; sleep 0.4"#)
+        defer { stub.remove() }
+        // A provider of its own, so no other test hears it and it hears none.
+        let command = try XCTUnwrap(SignInCommand(provider: "synthetic-\(UUID().uuidString)", omp: stub.configuration, antigravity: stub.configuration))
+        var token: Int32 = 0
+        XCTAssertEqual(notify_register_check(command.endedNotification, &token), UInt32(NOTIFY_STATUS_OK))
+        defer { notify_cancel(token) }
+        func reportsAnEnd() -> Bool {
+            var isNew: Int32 = 0
+            notify_check(token, &isNew)
+            return isNew != 0
+        }
+        // The first check after a registration always says yes.
+        _ = reportsAnEnd()
+
+        for isClosed in [false, true] {
+            let folder = stub.directory.appendingPathComponent("script-\(isClosed)", isDirectory: true)
+            let file = folder.appendingPathComponent("Sign In.command")
+            let started = stub.directory.appendingPathComponent("started")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try command.script.write(to: file, atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: started)
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            process.arguments = ["-f", file.path]
+            process.standardOutput = FileHandle.nullDevice
+            try process.run()
+            while !FileManager.default.fileExists(atPath: started.path) { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertFalse(reportsAnEnd())
+            if isClosed { Darwin.kill(process.processIdentifier, SIGHUP) }
+            // Not waitUntilExit, which can wait forever when the test resumes on another thread than the one that started the script.
+            while process.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+
+            XCTAssertTrue(reportsAnEnd(), "window closed: \(isClosed)")
+        }
     }
 }
 
